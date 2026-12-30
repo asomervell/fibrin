@@ -1,0 +1,38 @@
+name: Test Fibrin
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    if: github.event.repository.private == false
+    runs-on: macos-15
+    timeout-minutes: 20
+    env:
+      BLOOD_TOOLCHAIN: local
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Verify and unpack Blood 0.0.25
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          mkdir "$RUNNER_TEMP/blood"
+          cd "$RUNNER_TEMP/blood"
+          curl -fsSL --retry 3 -o blood.tar.gz https://github.com/anomalyco/blood/releases/download/v0.0.25/blood-0.0.25-macos-arm64.tar.gz
+          echo 'd480f13c805a11a829297fd5dcc9cb0cef71fbcbbacae87725dd3edaabdbe566  blood.tar.gz' | shasum -a 256 -c -
+          tar -xzf blood.tar.gz
+          echo "BLOOD=$PWD/blood" >> "$GITHUB_ENV"
+      - name: Check, lint and run native and loopback tests
+        run: scripts/check
+      - name: Check the lockfile and generated manual
+        run: |
+          scripts/embed-readme
+          git diff --exit-code -- package.lock src/cli_regions_readme.blood

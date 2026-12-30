@@ -1,5 +1,7 @@
 namespace fibrin
 
+// Copyright (c) Tailscale Inc & contributors
+// SPDX-License-Identifier: BSD-3-Clause
 // Tailcat 755f7077 runSOCKS. Execute argv as supplied, preserving stdio and
 // the parent environment except for the proxy assigned to this command.
 priv fn socks_spawn(argv: Vec<str>, url: str) -> i32

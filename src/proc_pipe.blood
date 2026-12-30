@@ -1,5 +1,7 @@
 namespace fibrin
 
+// Copyright (c) Tailscale Inc & contributors
+// SPDX-License-Identifier: BSD-3-Clause
 // Tailcat 755f7077 tailcat_ssh.go and tailcat_exec.go, BSD-3-Clause.
 // One owner keeps the child and all pipes until both output streams drain.
 struct ProcOutput {

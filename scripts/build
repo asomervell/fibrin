@@ -4,5 +4,12 @@ umask 077
 cd "$(dirname "$0")/.."
 mkdir -p build
 compiler=${BLOOD:-blood}
+# A fresh cache needs package receipts before frozen operations can run.
+locked=$(shasum -a 256 package.lock)
+"$compiler" pkg fetch
+if [ "$(shasum -a 256 package.lock)" != "$locked" ]; then
+    echo 'package.lock changed during fetch. Review the pins before building.' >&2
+    exit 1
+fi
 "$compiler" --frozen pkg fetch
 exec "$compiler" --frozen build fibrin.main -o "$PWD/build/fibrin"

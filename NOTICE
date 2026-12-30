@@ -1,0 +1,27 @@
+Fibrin
+Copyright 2026 Andrew Somervell
+
+Original Fibrin code and documentation are licensed under the Apache
+License, Version 2.0. The full text is in LICENSE. The following works
+retain their own copyright notices and license terms.
+
+Fibrin includes ports of parts of Tailcat (755f7077) and Tailscale
+(8610e7cc655a) for peer discovery, relay transport, command-line tools
+and services. These were adapted to Blood with a mandatory hybrid
+handshake and a userspace network stack.
+Copyright (c) 2020 Tailscale Inc & contributors.
+BSD 3-Clause License, see licenses/Tailscale.txt.
+https://github.com/tailscale/tailcat/tree/755f707760abe40c9f273aa3c11736d2c7ce9f3f
+https://github.com/tailscale/tailscale/tree/8610e7cc655a
+
+The hybrid handshake, key helpers and transport include code ported
+from the Tailscale fork of wireguard-go (fa9c992be7d8).
+Copyright (C) 2017-2023 WireGuard LLC. All Rights Reserved.
+MIT License, see licenses/WireGuard.txt.
+https://github.com/tailscale/wireguard-go/tree/fa9c992be7d8
+
+The distributed executable includes the Blood runtime, standard library
+and packages from Blood v0.0.25. Copyright (c) 2026 Anomaly.
+See licenses/blood/LICENSE, licenses/blood/THIRD-PARTY-NOTICES.md and
+licenses/blood/UNICODE-LICENSE.txt.
+https://github.com/anomalyco/blood/tree/v0.0.25
