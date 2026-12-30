@@ -66,6 +66,15 @@ def main(exe):
         if not run(exe, env, 'readme').startswith(b'# Fibrin'):
             raise RuntimeError('offline manual unavailable')
         run(exe, env, '--hybrid=false', 'serve', success=False)
+        if os.name == 'nt':
+            run(exe, env, 'genkey', '--client', '--key=example', success=False)
+            run(exe, env, '--key=new', '--derpmap-url=none', 'serve', 'files', success=False)
+            invitation = Path(tmp) / 'invitation'
+            run(exe, dict(env, TAILCAT_ADDR_FILE=str(invitation)),
+                '--key=new', '--derpmap-url=none', success=False)
+            if invitation.exists():
+                raise RuntimeError('unexpected invitation file')
+            print('Windows rejected unsupported file and identity operations', flush=True)
         transfer(exe, env, Path(tmp), False)
         transfer(exe, env, Path(tmp), True)
 

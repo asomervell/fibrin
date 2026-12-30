@@ -196,11 +196,6 @@ priv fn application(c: Cli) -> u8
     let serving = c.command == "serve"
     let .Some(plan) = parse_serve(if serving { c.spec.clone() } else { "" }) else { fail .Invalid }
     let policy = if serving { cli_policy(c, mut plan)? } else { ServicePolicy {} }
-    if !policy.argv.is_empty() {
-        let .Some(executable) = std.sys.which(policy.argv[0], .BinaryOnly) else { fail .Unavailable }
-        policy.argv[0] = executable
-    }
-    if policy.require_key { policy.auth = ssh_auth_load(c.authorized)? }
     if std.os.target() == .Windows {
         if policy.shell || !policy.root.is_empty() || !policy.argv.is_empty() || !plan.socket.is_empty() {
             return cli_error("Windows cannot host SSH, file, exec or Unix socket services")
@@ -209,6 +204,11 @@ priv fn application(c: Cli) -> u8
         let check = sftp_server(policy.root, policy.mode)?
         check.close()
     }
+    if !policy.argv.is_empty() {
+        let .Some(executable) = std.sys.which(policy.argv[0], .BinaryOnly) else { fail .Unavailable }
+        policy.argv[0] = executable
+    }
+    if policy.require_key { policy.auth = ssh_auth_load(c.authorized)? }
     if plan.services.contains("no-auth-ssh") {
         std.sys.Stdio.eprintln("Warning: no-auth-ssh allows anyone with access to run commands as this user")
     }
@@ -265,13 +265,22 @@ pub fn main() -> u8 {
         if std.os.target() == .Windows {
             // Windows reports synthetic Unix mode bits. Do not create or
             // accept saved identities until we can verify their ACLs.
-            if c.command == "genkey" && c.r#region != "list" || !c.key.is_empty() && c.key != "new" || !c.identity.is_empty() {
+            if c.command == "genkey" && (c.r#region != "list" || c.list_keys || c.delete_key)
+                || !c.key.is_empty() && c.key != "new" || !c.identity.is_empty() {
                 return cli_error("Use --key=new on Windows. Saved identities require POSIX permissions.")
             }
         }
         if c.command == "socks" && c.address.contains(".") && std.sys.which(c.address, .BinaryOnly).is_some() {
             if (try c.argv.insert(0, c.address.clone())) is .Err(_) { return cli_error("Invalid command") }
             c.address = ""
+        }
+        if std.os.target() == .Windows {
+            if c.command == "serve" && std.sys.Env.var("TAILCAT_ADDR_FILE").is_some() {
+                return cli_error("Unset TAILCAT_ADDR_FILE on Windows. Read the invitation from stderr.")
+            }
+            if c.open_browser || c.command == "socks" && !c.argv.is_empty() {
+                return cli_error("Windows cannot launch browser or SOCKS child processes")
+            }
         }
         if c.address.contains(".") {
             let .Some(address) = resolve_name(c.address) else { return cli_error("Cannot resolve Tailcat address") }

@@ -1,10 +1,25 @@
 # Fibrin guide
 
-Start with the [two-Mac example](../README.md#send-your-first-message).
+Start with the [two-device example](../README.md#send-your-first-message).
 Commands assume the executable is in the current directory. When building
 from source, replace `./fibrin` with `build/fibrin`. Run each `read` command
 on its own and paste the requested value before continuing. For each new
 server, read the new invitation with `read -r addr` on the client.
+
+## Windows limitations
+
+The x64 build runs natively. Test a one-shot pipe with `--key=new` first.
+Close the sender's input after the message. Interactive duplex input has
+not been verified on Windows. The remaining shell examples use POSIX syntax.
+
+- Each run uses a fresh identity. Fibrin cannot check Windows file ACLs
+  yet, so it refuses saved keys, explicit SSH identity files and
+  `TAILCAT_ADDR_FILE`. Use a macOS or Linux client for a persistent allowlist.
+- Host SSH, file shares, upload inboxes, exec and Unix socket services
+  on macOS or Linux. On Windows use `forward` without `--open-browser`
+  and start SOCKS clients separately.
+- Automatic local IPv6 interface discovery runs on macOS and Linux.
+  To advertise a specific IPv6 address on Windows, use `--advertise=IP`.
 
 ## Serve an application
 
@@ -203,7 +218,7 @@ reconnection. Testing has covered direct IPv4 and relay transfers between Wi-Fi 
 ## Troubleshooting
 
 - **No invitation appears.** Check the receiver's stderr. Test with
-  `./fibrin --key=new --derpmap-url=none` in two terminals on one Mac to
+  `./fibrin --key=new --derpmap-url=none` in two terminals on one computer to
   isolate the public relay and DNS from the local setup. Only the receiver
   needs that flag.
 - **The client times out.** Check that the server is still running, the
@@ -213,7 +228,7 @@ reconnection. Testing has covered direct IPv4 and relay transfers between Wi-Fi 
   Try `./fibrin --key=workstation ping --until-direct --timeout=15s "$addr"`.
   If UDP is blocked, omit `--until-direct` to use the relay.
 - **The direct address belongs to a VPN.** Use `--advertise=IP` with each
-  Mac's own Wi-Fi address on both commands and request a direct ping.
+  computer's own Wi-Fi address on both commands and request a direct ping.
   The peers can still discover public mappings through STUN.
 - **An invitation was exposed.** Stop the receiver and follow the
   [security policy](../SECURITY.md). Removing a public post alone cannot

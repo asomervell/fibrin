@@ -6,11 +6,31 @@ first. Follow the [security policy](SECURITY.md) for sensitive reports.
 
 ## Local development
 
-Use an Apple silicon Mac with Command Line Tools, Python 3.9 or later,
-OpenSSH tools and [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25).
+For the full integration suite use an Apple silicon Mac with Command Line
+Tools, Python 3.9 or later, OpenSSH tools and [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28).
 Set `BLOOD` to the absolute path of the compiler if needed. The first
 build downloads packages and verifies them against the lockfile. Use
 `scripts/build` before running individual frozen checks with a new cache.
+
+On Linux, install Clang and `shasum`, run `scripts/build` and then run
+`blood --frozen test --engine native`. On Windows x64, install Clang 16+
+and lld-link, Visual Studio Build Tools with the C++ desktop workload
+and a Windows SDK. From PowerShell at the repository root, run
+
+```powershell
+blood pkg fetch
+git diff --exit-code -- package.lock
+blood --frozen check
+blood --frozen lint
+New-Item -ItemType Directory -Force build | Out-Null
+blood --frozen build fibrin.main -o build/fibrin.exe
+python -E tests/portable.py build/fibrin.exe
+```
+
+On macOS and Linux, run `python3 -E tests/portable.py build/fibrin` for
+the same loopback handshake, ping and byte transfer checks. The
+[CI workflow](https://github.com/asomervell/fibrin/blob/main/.github/workflows/test.yml)
+builds and tests on native runners for all four release targets.
 
 Keep the runtime and protocol implementation in Blood. Prefer a focused
 regression test for a bug. For protocol changes, identify the upstream

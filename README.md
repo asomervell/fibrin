@@ -10,50 +10,80 @@ exchange. Identity authentication still uses classical keys. The cryptography
 and network stack have not been independently audited. Use test data and
 keep Fibrin out of production. See the [security policy](SECURITY.md).
 
-## Download for Apple silicon
+## Download Fibrin 0.4.0
 
-[Download v0.3.1](https://github.com/asomervell/fibrin/releases/tag/v0.3.1)
-for Apple silicon Macs. The executable targets macOS 15 or newer and is
-Developer ID signed and notarized. In an empty directory on each Mac, run
+Choose an archive for each computer. The [prerelease](https://github.com/asomervell/fibrin/releases/tag/v0.4.0)
+includes [SHA256SUMS](https://github.com/asomervell/fibrin/releases/download/v0.4.0/SHA256SUMS)
+and a standalone executable in each archive.
+
+| Platform | Download | Requirements |
+| --- | --- | --- |
+| macOS on Apple silicon | [fibrin-macos-arm64.tar.gz](https://github.com/asomervell/fibrin/releases/download/v0.4.0/fibrin-macos-arm64.tar.gz) | macOS 15 or newer, Developer ID signed and notarized |
+| Linux x86-64 | [fibrin-linux-x86_64.tar.gz](https://github.com/asomervell/fibrin/releases/download/v0.4.0/fibrin-linux-x86_64.tar.gz) | glibc 2.34 or newer |
+| Linux ARM64 | [fibrin-linux-arm64.tar.gz](https://github.com/asomervell/fibrin/releases/download/v0.4.0/fibrin-linux-arm64.tar.gz) | glibc 2.34 or newer |
+| Windows x64 | [fibrin-windows-x86_64.zip](https://github.com/asomervell/fibrin/releases/download/v0.4.0/fibrin-windows-x86_64.zip) | [Visual C++ x64 runtime](https://aka.ms/vs/17/release/vc_redist.x64.exe), unsigned executable |
+
+### macOS and Linux
+
+Run this in an empty directory. On Linux, set `file` to the archive name
+for your processor from the table above.
 
 ```sh
-base=https://github.com/asomervell/fibrin/releases/download/v0.3.1
-curl -fLO "$base/fibrin-macos-arm64.tar.gz" &&
+file=fibrin-macos-arm64.tar.gz
+base=https://github.com/asomervell/fibrin/releases/download/v0.4.0
+curl -fLO "$base/$file" &&
 curl -fLO "$base/SHA256SUMS" &&
-shasum -a 256 -c SHA256SUMS &&
-tar -xzf fibrin-macos-arm64.tar.gz &&
-codesign --verify --strict ./fibrin &&
+grep -F "  $file" SHA256SUMS | shasum -a 256 -c - &&
+tar -xzf "$file" &&
 ./fibrin version
 ```
 
+On macOS, verify the signature with `codesign --verify --strict ./fibrin`.
+On Linux, you can replace `shasum -a 256` with `sha256sum`.
+
+### Windows
+
+Download the ZIP and SHA256SUMS into an empty directory. Open PowerShell
+there and run
+
+```powershell
+$file = "fibrin-windows-x86_64.zip"
+$hash = (Get-FileHash $file -Algorithm SHA256).Hash
+if ((Get-Content SHA256SUMS) -notcontains "$hash  $file") { throw "Checksum mismatch" }
+Expand-Archive $file -DestinationPath .
+.\fibrin.exe version
+```
+
+Use `--key=new` on Windows. Start with the one-shot transfer below.
+See [Windows limitations](docs/guide.md#windows-limitations) before
+setting up services.
+
 ## Send your first message
 
-On the receiving Mac, run
+On the receiving computer, run `./fibrin --key=new` on macOS or Linux,
+or `.\fibrin.exe --key=new` in PowerShell. Leave it running and send the
+printed `tc…` invitation privately to the sender. **Anyone with the
+invitation can connect.** Keep it out of screenshots, issue reports and logs.
 
-```sh
-./fibrin --key=new
-```
-
-Leave it running. Send the printed `tc…` invitation privately to the other
-Mac. **Anyone with the invitation can connect.** Keep it out of screenshots,
-issue reports and logs.
-
-On the sending Mac, run this line, paste the invitation and press Return.
-
-```sh
-read -r addr
-```
-
-Then send a message.
+On macOS or Linux, run `read -r addr`, paste the invitation and press
+Return. Then send a message.
 
 ```sh
 printf 'hello from Fibrin\n' | ./fibrin --key=new "$addr"
 unset addr
 ```
 
+In PowerShell, use the following commands instead.
+
+```powershell
+$addr = Read-Host "Invitation"
+"hello from Fibrin" | .\fibrin.exe --key=new $addr
+Remove-Variable addr
+```
+
 The receiver prints `hello from Fibrin` and exits. Start it again for a fresh
 invitation. For a local test, add `--derpmap-url=none` to the receiver and
-use a second terminal on the same Mac.
+use a second terminal on the same computer.
 
 ## How the connection works
 
@@ -74,9 +104,10 @@ explicit server allowlist.
 
 ## Build from source
 
-Install [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25)
-and the macOS Command Line Tools. The workspace pins the compiler and
-`package.lock` pins the packages. From the repository root, run
+Install [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28)
+and your platform's native build tools. The workspace pins the compiler and
+`package.lock` pins the packages. On macOS, run these commands from the
+repository root. For Linux and Windows, see [Contributing](CONTRIBUTING.md).
 
 ```sh
 scripts/build

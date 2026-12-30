@@ -117,7 +117,7 @@ priv fn cli_load_key(path: str, c: Cli) -> Option<CliIdentity> needs { std.sys.F
 }
 
 fn cli_identity(c: Cli) -> Option<CliIdentity> needs { std.sys.Env, std.sys.Fs, std.sys.Random } {
-    if c.key == "new" { return cli_random(c.psk, 16) }
+    if c.key == "new" || std.os.target() == .Windows && c.key.is_empty() { return cli_random(c.psk, 16) }
     if !c.key.is_empty() {
         let .Some(path) = cli_key_path(c.key) else { return .None }
         return cli_load_key(path, c)

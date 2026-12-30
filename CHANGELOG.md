@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.4.0](https://github.com/asomervell/fibrin/releases/tag/v0.4.0) · 2026-12-30
+
+- Upgraded the compiler, runtime and locked Blood packages to 0.0.28.
+- Added native Linux x86-64 and ARM64 archives and a Windows x64 ZIP
+  alongside the signed, notarized Apple silicon build.
+- Added native CI checks for hybrid connections, ping and byte-for-byte
+  transfers using both default and relay-only routing on all four builds.
+- Windows uses temporary identities. See the [guide](docs/guide.md#windows-limitations)
+  for service and IPv6 discovery restrictions.
+
 ## [0.3.1](https://github.com/asomervell/fibrin/releases/tag/v0.3.1) · 2026-12-30
 
 First public prerelease for Apple silicon Macs.
