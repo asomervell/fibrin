@@ -44,7 +44,7 @@ Use exec and no-auth-ssh only with trusted clients. An address or QR code
 can grant access to your commands and files. Use ADDRESS:PATH for remote files.
 
 Use --derpmap-url=none for a disposable loopback relay. For a running
-local relay, use --relay=127.0.0.1:MAP_PORT. Use --advertise=IP for direct UDP.
+local relay, use --relay=127.0.0.1:MAP_PORT. Use --advertise=IP to limit direct UDP to one IPv4 or IPv6 address.
 Use --verbose for diagnostics and --udp for datagrams. Hybrid key exchange is mandatory.
 A server address normally includes a pre-shared key. Keep it and parse output
 private. Restrict clients with --allow before sharing a service.
@@ -180,7 +180,7 @@ fn cli_builtin(c: Cli) -> Option<u8>
     if !c.hybrid { return .Some(cli_error("Fibrin requires hybrid ML-KEM-768")) }
     match c.command {
         "help" => .Some(cli_emit(cli_help())),
-        "version" => .Some(cli_emit("fibrin 0.2.0 (Tailcat 755f7077, hybrid ML-KEM-768)")),
+        "version" => .Some(cli_emit("fibrin 0.3.0 (Tailcat 755f7077, hybrid ML-KEM-768)")),
         "genkey" | "resolve" => .Some(cli_map_command(c)),
         "printpub" => .Some(cli_printpub(c)),
         "readme" => {

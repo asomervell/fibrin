@@ -7,7 +7,9 @@ priv fn reconnect_link(mut s: DerpServer, key: [u8; 32]) -> Link
     let relay = s.register(key)?
     errdefer relay.close()
     let udp = std.sys.bind_udp(std.sys.SocketAddr.localhost(0)) catch { _ => fail .Io }
-    Link { relay, servers: Vec.new_linear<DerpServer>(), udp, relay_only: false }
+    let paths = Vec.new_linear<DirectSocket>()
+    paths.push_linear(DirectSocket { fd: move udp, v6: false })
+    Link { relay, servers: Vec.new_linear<DerpServer>(), paths, relay_only: false }
 }
 
 priv fn disconnect_peer(mut s: DerpServer) needs { std.sys.Net } fails { DerpError } {

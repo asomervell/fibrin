@@ -1,7 +1,7 @@
 Package {
     name: "fibrin"
-    ffi: Ffi { symbols: [] }
-    version: "0.2.0"
+    ffi: Ffi { symbols: ["getifaddrs", "freeifaddrs"] }
+    version: "0.3.0"
     entry: "fibrin.main"
     deps: [
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }

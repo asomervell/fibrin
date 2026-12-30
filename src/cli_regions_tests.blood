@@ -62,7 +62,7 @@ test "CLI regions pin a region at key creation and embed at most two DERP nodes"
             assert pack_regions(from_id.regions) == pack_regions(named.regions)
             let r = from_id.regions[0]
             assert r.RegionID == 7 && r.Nodes.len() == 2
-            assert r.Nodes[0].IPv6 == "" && r.Nodes[1].IPv6 == ""
+            assert r.Nodes[0].IPv6 == "" && r.Nodes[1].IPv6 == "2001:db8::10"
             assert r.Nodes[0].IPv4 == "192.0.2.9" && r.Nodes[0].DERPPort == 444
             assert r.Nodes[0].HostName == "first.test" && r.Nodes[1].HostName == "second.test"
             assert cli_select_region(Cli { r#region: "8", embed_derp_map: true }, "") is .Err(_)
@@ -77,12 +77,12 @@ test "CLI regions pin a region at key creation and embed at most two DERP nodes"
     }
 }
 
-test "CLI regions retain the local relay TLS certificate when dropping IPv6" {
+test "CLI regions retain the local relay TLS certificate and IPv6-only relays" {
     let local = Relay { HostName: "relay.fibrin.test", IPv6: "fibrin-test-leaf" }
     let remote = Relay { HostName: "remote.test", IPv6: "2001:db8::1" }
     let r = cli_embed_region(RelayRegion { Nodes: [local, remote] }, true)
     assert r.Nodes[0].IPv6 == "fibrin-test-leaf"
-    assert r.Nodes[1].IPv6.is_empty()
+    assert r.Nodes[1].IPv6 == "2001:db8::1"
 }
 
 test "CLI regions resolve retains IPv6, key material and bytes of embedded addresses" {

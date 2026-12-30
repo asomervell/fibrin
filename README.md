@@ -14,6 +14,33 @@ The tested platform is macOS on Apple silicon.
 **Experimental.** The cryptography and networking code have not been
 independently audited. Keep this out of production until reviewed.
 
+## Try two Macs
+
+On each Apple silicon Mac, download the prerelease using a GitHub account
+with repository access. Run these commands in an empty directory.
+
+```sh
+gh release download v0.3.0 -R asomervell/fibrin -p fibrin-macos-arm64.tar.gz -p SHA256SUMS
+shasum -a 256 -c SHA256SUMS && tar -xzf fibrin-macos-arm64.tar.gz
+```
+
+On the receiving Mac, run `./fibrin --key=new`. Leave it running and send
+the printed `tc…` invitation privately to the other Mac. Anyone with the
+invitation can use it while the receiver is listening. On the sending Mac,
+run the first line, paste the invitation and press Return, then run the
+remaining lines.
+
+```sh
+read -r addr
+printf 'hello\n' | ./fibrin --key=new "$addr"
+unset addr
+```
+
+The receiver prints `hello` and exits. Both Macs contact the public relay
+infrastructure. They can communicate through the relay when direct UDP is
+unavailable. For an ongoing port forward, follow the application example
+below, replacing `build/fibrin` with `./fibrin`.
+
 ## Build and try it locally
 
 Install Blood 0.0.25 and the macOS Command Line Tools. Set `BLOOD` to the
@@ -177,6 +204,9 @@ The example expects an echo service on port 8181 for both TCP and UDP.
 1. Pass a fresh 32-byte private key to `Network.open` in a `Config`.
    Clients supply `address`. Servers specify `ports` and `allow`, then
    share `Network.address` privately. Use `local_relay` for local tests.
+   Set `Config.ipv6` to the IPv6 addresses to advertise. The example uses
+   `fibrin.local_ipv6()` with the `Interfaces` and `std.Unsafe` effects to
+   read the operating system interface list.
 2. Drive `turn()` regularly on one owner. It advances relay and UDP I/O,
    discovery, key rotation and retransmission. Servers receive newly
    accepted handles. Clients wait for `ready()` before calling
@@ -224,7 +254,11 @@ and does not pin a separate SSH host beyond it.
 Fibrin handles one SSH session channel per connection. It does not read
 OpenSSH configuration files. The copy client refuses symlinks and needs
 a new target for same-server file copies. The SOCKS listener is restricted
-to loopback. Direct discovery uses IPv4. Region selection races STUN probes,
+to loopback. The CLI discovers direct paths over IPv4 and IPv6. Scoped
+link-local IPv6 addresses are excluded. To test one family, use
+`--advertise=IP` with a local address on each peer and run
+`ping --until-direct`. This limits direct discovery to that family.
+Region selection races STUN probes,
 tries bounded HTTPS latency checks when UDP is unavailable, then falls back
 to a random region. A lost external relay registration has a five-attempt,
 30-second retry budget. Certificate and authentication failures stop
@@ -253,6 +287,13 @@ scripts/check --stock /absolute/path/to/tailcat --mac user@host
 SSH carries the bootstrap relay between hosts. The test requires a direct
 UDP path and checks the received bytes, a forced command and an SFTP listing. The optional stock binary is used
 only as a separate interoperability peer.
+
+To test the normal public map and a compact invitation on two dual-stack
+Macs, run `python3 -E tests/devices.py --mac user@host`. This uses SSH to
+stage and launch the binary with forwarding disabled. It checks a one-shot
+message, direct IPv6 with explicit and automatic receiver addressing,
+direct IPv4 and relay-only transfers. Both Macs need a routable IPv6
+address on `en0`, or specify another interface with `--interface`.
 
 The port retains the [Tailscale BSD notice](LICENSE.tailscale) and
 [WireGuard MIT notice](LICENSE.wireguard). A license for original Fibrin

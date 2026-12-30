@@ -1,0 +1,78 @@
+namespace fibrin
+
+test "advertise accepts a native IPv6 address and rejects scoped and unusable literals" {
+    let .Some(c) = cli_args(["--advertise=fd12:3456::1", "serve"]) else { assert false
+        return }
+    assert c.advertise == "fd12:3456::1"
+    for bad in ["::", "::1", "fe80::1", "ff02::1", "not-an-address"] {
+        assert cli_args(["--advertise=$bad"]) is .None
+    }
+}
+
+test "relay discovery retains explicit IPv6 and skips the private certificate extension" {
+    provide { std.sys.Host } {
+        let v6 = std.sys.SocketAddr.parse("[2001:db8::8]:443")?
+        let relay = Relay { IPv4: "none", IPv6: "2001:db8::8", HostName: "example.test" }
+        assert relay_candidates(relay) == [v6]
+        let dual = relay.clone()
+        dual.IPv4 = "192.0.2.5"
+        let eps = relay_candidates(dual)
+        assert eps.len() == 2 && eps.contains(v6)
+        let pinned = Relay { IPv4: "127.0.0.1", IPv6: "fibrin-invalid", HostName: "relay.fibrin.test" }
+        assert relay_candidates(pinned) == [std.sys.SocketAddr.localhost(443)]
+    }
+}
+
+test "dual-stack direct sockets exchange IPv6 and IPv4 independently" {
+    provide { std.sys.Host } {
+        let paths = open_paths(false)
+        defer paths.drain_with { move socket => socket.close() }
+        assert paths.len_linear() == 2
+        for socket in paths.view_linear() {
+            let port = std.sys.Net.local_port(socket.fd)?
+            let ep = if socket.v6 { std.sys.SocketAddr.localhost_v6(port) } else { std.sys.SocketAddr.localhost(port) }
+            let data = std.bytes.Bytes.new()
+            assert send_direct(paths, ep, "dual-stack")
+            let deadline = clock_ms() + 1000
+            while data.len() == 0 && clock_ms() < deadline {
+                if (try std.sys.Net.recv_from(socket.fd, mut data, 2048)) is .Ok(msg) { assert msg.addr == ep }
+            }
+            assert std.slice.eq(data.view_of(), "dual-stack")
+        }
+    }
+}
+
+test "discovery prioritizes both STUN mappings and cycles through many interfaces" {
+    provide { std.sys.Host } {
+        let l = local_identity(as_key(fresh(32)?), [], false)?
+        defer l.wipe()
+        for i in 1..13 {
+            l.endpoints.push(std.sys.SocketAddr.v6(std.sys.Ipv6Addr.parse("fd42::$i")?, 4000))
+        }
+        for i in 1..17 {
+            l.endpoints.push(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.parse("192.0.2.$i")?, 5000))
+        }
+        let a = std.sys.SocketAddr.parse("198.51.100.9:12345")?
+        let b = std.sys.SocketAddr.parse("[2001:db8::1]:34567")?
+        assert l.note_mapping(a) && l.note_mapping(b) && !l.note_mapping(b)
+        let first = l.candidates(0)
+        let second = l.candidates(4000)
+        assert first.len() == 16 && second.len() == 16
+        assert first[0] == a && first[1] == b && second[0] == a && second[1] == b
+        for ep in l.endpoints { assert first.contains(ep) || second.contains(ep) }
+        let changed = a.with_port(12346)
+        assert l.note_mapping(changed)
+        assert !l.candidates(0).contains(a) && l.candidates(0).contains(changed)
+    }
+}
+
+test "no available direct sockets permits automatic relay operation" {
+    provide { std.sys.Host } {
+        let paths = bind_paths([])
+        defer paths.drain_with { move socket => socket.close() }
+        let cfg = Config { key: [1u8; 32] }
+        assert paths.is_empty_linear() && advertised(paths, cfg)?.is_empty()
+        cfg.advertise = "fd42::1"
+        assert (try advertised(paths, cfg)) is .Err(Error.Network)
+    }
+}

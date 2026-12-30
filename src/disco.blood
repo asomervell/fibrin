@@ -128,3 +128,22 @@ fn disco_open(local_disco_private: [u8; 32], remote_disco_public: [u8; 32],
     }
     disco_decode(plain)
 }
+
+// A disco hint carries no zone ID. A peer's interface scope cannot be
+// reused on this machine. Mapped addresses arrive as canonical IPv4.
+fn disco_candidate(addr: std.sys.SocketAddr) -> bool {
+    if addr.port() == 0 || addr.scope_id() != 0 { return false }
+    match addr.ip() {
+        .V4(ip) => {
+            let octets = ip.octets()
+            octets[0] != 0 && octets[0] < 224 && octets[0] != 127 && octets[3] != 255
+        },
+        .V6(ip) => {
+            let b = ip.octets()
+            if b[0] == 255 || b[0] == 254 && b[1] & 192 == 128 { return false }
+            // Exclude ::/96 (including loopback) and ::ffff:0:0/96.
+            !std.slice.eq(b[0..12], [0u8; 12]) &&
+                !(std.slice.eq(b[0..10], [0u8; 10]) && b[10] == 255 && b[11] == 255)
+        },
+    }
+}

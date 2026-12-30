@@ -24,6 +24,7 @@ pub struct Config {
     pub ports: Vec<u16> = []
     pub any_port: bool = false
     pub exit_node: bool = false
+    pub ipv6: Vec<std.sys.Ipv6Addr> = []
     pub advertise: str = ""
     pub relay_only: bool = false
     pub local_relay: bool = false
@@ -61,7 +62,7 @@ pub fn Network.open(cfg: Config) -> Network
     }
     let l = local_identity(cfg.key, psk, client)?
     errdefer l.wipe()
-    let link = open_link(mut l, mut regions, cfg.relay_only, cfg.advertise)?
+    let link = open_link(mut l, mut regions, cfg)?
     errdefer link.close()
     let address = if client { cfg.address.clone() }
     else if !cfg.full_address && cfg.regions.is_empty() && !cfg.local_relay {
@@ -183,12 +184,13 @@ priv fn Network.deliver(mut n: Network, i: u64, data: [u8], ep: Option<std.sys.S
 
 priv fn Network.datagram(mut n: Network, ep: std.sys.SocketAddr, data: [u8], now: u64, mut incoming: Vec<u64>)
         needs { std.sys.Net, std.sys.Random } fails { Error } {
-    if data.len() < 8 { return }
-    if n.link.stun == .Some(ep) && !n.link.transaction.is_empty() {
-        if stun_response(data, n.link.transaction) is .Some(addr) {
-            n.link.transaction.clear()
-            if !n.local.endpoints.contains(addr) && n.local.endpoints.len() < 32 {
-                n.local.endpoints.push(addr)
+    if data.len() < 8 || !n.link.accepts(ep) { return }
+    for j in 0..n.link.probes.len() {
+        if n.link.probes[j].dst != ep || n.link.probes[j].transaction.is_empty() { continue }
+        if stun_response(data, n.link.probes[j].transaction) is .Some(addr) {
+            n.link.probes[j].transaction.clear()
+            if addr.is_v6() != ep.is_v6() || !disco_candidate(addr) { return }
+            if n.local.note_mapping(addr) {
                 for i in 0..n.peers.len() { n.peers[i].last_advert = 0 }
             }
             return
@@ -221,10 +223,14 @@ priv fn Network.receive(mut n: Network, now: u64, mut incoming: Vec<u64>)
     }
     if n.link.relay_only { return }
     let data = std.bytes.Bytes.with_capacity(2048)
-    for count in 0..128 {
-        data.clear()
-        let .Ok(msg) = try std.sys.Net.recv_from(n.link.udp, mut data, 2048) else { break }
-        n.datagram(msg.addr, data.view_of(), now, mut incoming)?
+    for i in 0..n.link.paths.len_linear() {
+        for count in 0..128 {
+            data.clear()
+            let .Ok(msg) = try std.sys.Net.recv_from(n.link.paths.view_linear()[i].fd, mut data, 2048) else { break }
+            if msg.addr.is_v6() == n.link.paths.view_linear()[i].v6 {
+                n.datagram(msg.addr, data.view_of(), now, mut incoming)?
+            }
+        }
     }
 }
 

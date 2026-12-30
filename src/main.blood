@@ -185,7 +185,7 @@ priv fn ssh_client(config: Config, c: Cli) -> u8
 
 priv fn application(c: Cli) -> u8
         needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns,
-                std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Tty, std.os.Libc } fails { Error } {
+                std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Tty, std.os.Libc, Interfaces, std.Unsafe } fails { Error } {
     if c.command == "relay" {
         derp_serve(c.port) catch { _ => fail .Network }
         return 0
@@ -224,6 +224,7 @@ priv fn application(c: Cli) -> u8
     let config = Config { key: key.private_key, psk: key.psk.clone(), disable_psk: key.psk.is_empty(), address: c.address.clone(), allow, ports,
         exit_node: exit, any_port: once || exit || plan.services.contains("exec") || !plan.socket.is_empty(), advertise: c.advertise.clone(),
         relay_only: only, local_relay: local, full_address: c.full_address, region_id: key.region_id, derp_map_url: url, regions: key.regions.clone() }
+    if !only && c.advertise.is_empty() { config.ipv6 = local_ipv6() ?? [] }
     defer std.mem.volatile_zero(mut config.key)
     defer config.psk.zeroize()
     if c.command == "socks" { return run_socks(c, config)? }
@@ -232,6 +233,9 @@ priv fn application(c: Cli) -> u8
     defer n.close()
     if serving {
         n.log.enabled = c.log
+        if c.verbose {
+            for ep in n.local.candidates(0) { std.sys.Stdio.eprintln("Direct candidate ${ep.text()}") }
+        }
         publish_address(n.address, c.json)?
         if c.qr {
             let .Some(qr) = qr_terminal(n.address) else { fail .Limit }
@@ -252,7 +256,7 @@ priv fn application(c: Cli) -> u8
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, Interfaces, std.Unsafe } {
         let .Some(c) = cli_args(std.os.args()) else { return cli_error("Invalid arguments. Try fibrin --help") }
         if c.command == "socks" && c.address.contains(".") && std.sys.which(c.address, .BinaryOnly).is_some() {
             if (try c.argv.insert(0, c.address.clone())) is .Err(_) { return cli_error("Invalid command") }

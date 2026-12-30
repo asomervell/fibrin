@@ -1,0 +1,96 @@
+namespace fibrin
+
+struct DirectSocket { fd: std.os.Fd, v6: bool }
+
+fn DirectSocket.close(move s: DirectSocket) needs { std.sys.Net } {
+    let DirectSocket { fd, .. } = move s
+    std.sys.Net.close_quiet(move fd)
+}
+
+fn open_paths(relay_only: bool) -> Vec<DirectSocket> needs { std.sys.Net } {
+    if relay_only { return Vec.new_linear<DirectSocket>() }
+    bind_paths([std.sys.SocketAddr.unspecified_v6(0), std.sys.SocketAddr.unspecified(0)])
+}
+
+// No usable UDP socket still permits a relay connection.
+fn bind_paths(bindings: [std.sys.SocketAddr]) -> Vec<DirectSocket> needs { std.sys.Net } {
+    let paths = Vec.new_linear<DirectSocket>()
+    // Separate ephemeral ports let IPv4 work on hosts without IPv6,
+    // and avoid relying on the platform's IPv4-mapped socket default.
+    for addr in bindings {
+        let .Ok(fd) = try std.sys.bind_udp(addr) else { continue }
+        if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(_) {
+            std.sys.Net.close_quiet(move fd)
+            continue
+        }
+        paths.push_linear(DirectSocket { fd, v6: addr.is_v6() })
+    }
+    move paths
+}
+
+fn send_direct(paths: Vec<DirectSocket>, ep: std.sys.SocketAddr, data: [u8]) -> bool needs { std.sys.Net } {
+    for socket in paths.view_linear() {
+        if socket.v6 == ep.is_v6() { return (try std.sys.Net.send_to(socket.fd, ep, data)) is .Ok(_) }
+    }
+    false
+}
+
+fn advertised(paths: Vec<DirectSocket>, cfg: Config) -> Vec<std.sys.SocketAddr> needs { std.sys.Net } fails { Error } {
+    let out: Vec<std.sys.SocketAddr> = []
+    for socket in paths.view_linear() {
+        let port = std.sys.Net.local_port(socket.fd) catch { _ => fail .Network }
+        if !cfg.advertise.is_empty() {
+            let addr = std.sys.SocketAddr.parse_ip(cfg.advertise, port) catch { _ => fail .Invalid }
+            if !disco_candidate(addr) { fail .Invalid }
+            if socket.v6 == addr.is_v6() { out.push(addr) }
+        } else if socket.v6 {
+            for ip in cfg.ipv6 {
+                let addr = std.sys.SocketAddr.v6(ip, port)
+                if disco_candidate(addr) && !out.contains(addr) && out.len() < 12 { out.push(addr) }
+            }
+        } else {
+            for ip in std.sys.Net.local_addrs() ?? [] {
+                let addr = std.sys.SocketAddr.v4(ip, port)
+                if disco_candidate(addr) && !out.contains(addr) && out.len() < 28 { out.push(addr) }
+            }
+        }
+    }
+    if !cfg.relay_only && !cfg.advertise.is_empty() && out.is_empty() { fail .Network }
+    out
+}
+
+const DIRECT_PROBES: u64 = 16
+
+// A refreshed mapping replaces the stale port for that socket family.
+fn Local.note_mapping(mut l: Local, ep: std.sys.SocketAddr) -> bool {
+    for i in 0..l.mapped.len() {
+        if l.mapped[i] == ep { return false }
+        if l.mapped[i].is_v6() == ep.is_v6() {
+            l.mapped[i] = ep
+            return true
+        }
+    }
+    l.mapped.push(ep)
+    true
+}
+
+// Put public mappings first. Interleave the families and cycle over
+// additional interfaces every four seconds within the peer's probe budget.
+fn Local.candidates(l: Local, now: u64) -> Vec<std.sys.SocketAddr> {
+    let out = l.mapped.clone()
+    let v6: Vec<std.sys.SocketAddr> = []
+    let v4: Vec<std.sys.SocketAddr> = []
+    for ep in l.endpoints {
+        if out.contains(ep) { continue }
+        if ep.is_v6() { v6.push(ep) } else { v4.push(ep) }
+    }
+    let ordered: Vec<std.sys.SocketAddr> = []
+    for i in 0..std.num.max(v4.len(), v6.len()) {
+        if i < v6.len() { ordered.push(v6[i]) }
+        if i < v4.len() { ordered.push(v4[i]) }
+    }
+    let room = DIRECT_PROBES - out.len()
+    let start = if ordered.len() > room { (now / 4000) * room % ordered.len() } else { 0 }
+    for i in 0..std.num.min(room, ordered.len()) { out.push(ordered[(start + i) % ordered.len()]) }
+    out
+}

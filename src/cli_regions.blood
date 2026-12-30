@@ -50,7 +50,7 @@ priv fn cli_custom_region(text: str) -> Option<CliRegion> {
     .Some(CliRegion { regions: [r] })
 }
 
-// map_fetch has already filtered STUN-only nodes. Genkey omits IPv6
+// map_fetch has already filtered STUN-only nodes. Genkey omits redundant IPv6
 // addresses for brevity, whereas resolve retains both address families.
 priv fn cli_embed_region(value: RelayRegion, genkey: bool) -> RelayRegion {
     let r = value.clone()
@@ -60,7 +60,7 @@ priv fn cli_embed_region(value: RelayRegion, genkey: bool) -> RelayRegion {
             // The IPv4-only loopback relay stores its TLS leaf here instead
             // of an IPv6 address. connect_region checks it against CertName.
             if r.Nodes[i].HostName == "relay.fibrin.test" && r.Nodes[i].IPv6.starts_with("fibrin-") { continue }
-            r.Nodes[i].IPv6 = ""
+            if !r.Nodes[i].IPv4.is_empty() && r.Nodes[i].IPv4 != "none" { r.Nodes[i].IPv6 = "" }
         }
     }
     r

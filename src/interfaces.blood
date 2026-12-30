@@ -1,0 +1,44 @@
+namespace fibrin
+
+// Blood 0.0.25's Net.local_addrs only lists IPv4. Use the same system
+// interface list for IPv6 on 64-bit Darwin and Linux, copying addresses
+// before releasing the list. Other hosts can supply Config.ipv6 directly.
+pub shareable extern service Interfaces {
+    fn addresses(mut head: Option<std.ffi.Ptr<u8>>) -> i32 fails { std.os.Errno } = "getifaddrs"
+    fn release(head: std.ffi.Ptr<u8>) = "freeifaddrs"
+}
+
+pub fn local_ipv6() -> Vec<std.sys.Ipv6Addr> needs { Interfaces, std.Unsafe } fails { Error } {
+    let out: Vec<std.sys.Ipv6Addr> = []
+    if !(std.os.target() is .MacOs | .Linux) { return out }
+    let ptr: Option<std.ffi.Ptr<u8>> = .None
+    let _ = Interfaces.addresses(mut ptr) catch { _ => fail .Network }
+    let .Some(head) = ptr else { return out }
+    defer Interfaces.release(head)
+    let cur = head.raw()
+    while cur != 0 && out.len() < 16 {
+        // struct ifaddrs (LP64): next, name, flags, padding, sockaddr*.
+        let flags = std.ffi.Ptr.from_raw<u32>(cur + 16).read()
+        let sa = std.ffi.Ptr.from_raw<u64>(cur + 24).read()
+        cur = std.ffi.Ptr.from_raw<u64>(cur).read()
+        if sa == 0 || flags & 1 == 0 { continue }
+        let prefix = std.ffi.Ptr.from_raw<u16>(sa).read().to_u32()
+        let darwin = std.os.target() == .MacOs
+        if darwin && prefix & 255 < 28 { continue }
+        let family = if darwin { (prefix >> 8) & 255 } else { prefix & 65535 }
+        if family != std.os.AF_INET6.to_u32() { continue }
+        let ip = std.sys.Ipv6Addr.from_octets(std.ffi.Ptr.from_raw<[u8; 16]>(sa + 8).read())
+        if disco_candidate(std.sys.SocketAddr.v6(ip, 1)) && !out.contains(ip) { out.push(ip) }
+    }
+    out
+}
+
+test "local IPv6 interface list yields unique advertisable addresses" {
+    provide { Interfaces, std.Unsafe } {
+        let ips = local_ipv6()?
+        for i in 0..ips.len() {
+            assert disco_candidate(std.sys.SocketAddr.v6(ips[i], 1))
+            for j in 0..i { assert ips[i] != ips[j] }
+        }
+    }
+}

@@ -76,3 +76,35 @@ test "STUN rejects bad cookie, attribute length, family and zero port" {
         assert stun_response(packet, id) == .None
     }
 }
+
+test "STUN RFC 5769 section 2.3 IPv6 response and independent XOR encoding" {
+    let id = std.enc.hex_decode_vec("b7e7a701bc34d686fa87dfae")?
+    let packet = std.enc.hex_decode_vec("010100482112a442b7e7a701bc34d686fa87dfae8022000b7465737420766563746f7220002000140002a1470113a9faa5d3f179bc25f4b5bed2b9d900080014a382954e4be67bf11784c97c8292c275bfe3ed4180280004c8fb0b4c")?
+    let peer = std.sys.SocketAddr.parse("[2001:db8:1234:5678:11:2233:4455:6677]:32853")?
+    assert stun_attributes_valid(packet)
+    assert stun_response(packet, id) == .Some(peer)
+    let reply = stun_reply(stun_request(id), peer) ?? []
+    assert reply.len() == 44 && stun_response(reply, id) == .Some(peer)
+    assert std.slice.eq(reply[20..44], packet[36..60])
+    for i in 0..packet.len() { assert stun_response(packet[0..i], id).is_none() }
+    id[11] ^= 1
+    assert stun_response(packet, id).is_none()
+}
+
+test "STUN IPv6 plain mapping and malformed family or length" {
+    let packet = std.enc.hex_decode_vec("010100182112a442000102030405060708090a0b0001001400021f90fd120000000000000000000000000001")?
+    let id = packet.slice(8, 20)
+    assert stun_response(packet, id) == .Some(std.sys.SocketAddr.parse("[fd12::1]:8080")?)
+    packet[25] = 1
+    assert stun_response(packet, id).is_none()
+    packet[25] = 2
+    packet[23] = 19
+    assert stun_response(packet, id).is_none()
+    packet[23] = 20
+    packet[28] = 255
+    assert stun_response(packet, id).is_none()
+    for ip in ["::", "ff02::1", "fe80::1", "::ffff:127.0.0.1"] {
+        assert stun_reply(stun_request(id), std.sys.SocketAddr.parse_ip(ip, 8080)?).is_none()
+    }
+    assert stun_reply(stun_request(id), std.sys.SocketAddr.parse("[fd12::1]:0")?).is_none()
+}

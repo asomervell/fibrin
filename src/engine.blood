@@ -66,6 +66,7 @@ struct Local {
     client: bool
     instance: Vec<u8>
     endpoints: Vec<std.sys.SocketAddr> = []
+    mapped: Vec<std.sys.SocketAddr> = []
 }
 
 fn local_identity(key: [u8; 32], psk: [u8], client: bool) -> Local needs { std.sys.Random } fails { Error } {

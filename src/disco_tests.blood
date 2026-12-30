@@ -65,3 +65,30 @@ test "disco ignores unknown or truncated messages" {
     assert disco_encode(.Ping([], [])) is .None
     assert disco_encode(.Ping(Vec.filled<u8>(12, 0), [1])) is .None
 }
+
+test "disco IPv6 pong and encrypted mixed endpoints preserve address families and ports" {
+    let tx = std.enc.hex_decode_vec("0102030405060708090a0b0c")?
+    let ipv6 = std.sys.SocketAddr.parse("[fd12:3456::ab]:56789")?
+    let pong = std.enc.hex_decode_vec("02000102030405060708090a0b0cfd1234560000000000000000000000abddd5")?
+    assert disco_encode(.Pong(tx.clone(), ipv6)) == .Some(pong.clone())
+    assert disco_decode(pong) == .Some(.Pong(tx, ipv6))
+    let endpoints: Vec<std.sys.SocketAddr> = [ipv6, std.sys.SocketAddr.parse("10.0.0.4:56788")?]
+    let alice = disco_private([1u8; 32])
+    let bob = disco_private([2u8; 32])
+    let msg = DiscoMessage.CallMeMaybe(endpoints)
+    let packet = disco_seal(alice, std.crypto.x25519_public(bob), [3u8; 24], msg) ?? []
+    assert disco_open(bob, std.crypto.x25519_public(alice), packet) == .Some(msg)
+}
+
+test "disco candidates only use probeable unicast addresses without local zone IDs" {
+    for ip in ["::", "::1", "::2", "ff02::1", "fe80::2", "febf::2", "::ffff:10.0.0.1",
+               "0.1.2.3", "127.0.0.2", "224.0.0.1", "255.255.255.255", "10.0.0.255"] {
+        assert !disco_candidate(std.sys.SocketAddr.parse_ip(ip, 1234)?)
+    }
+    let ip = std.sys.Ipv6Addr.parse("fd80::1")?
+    assert !disco_candidate(std.sys.SocketAddr.v6_scoped(ip, 23, 1))
+    for ip in ["10.0.0.1", "fd80::1", "2001:db8::1"] {
+        assert disco_candidate(std.sys.SocketAddr.parse_ip(ip, 1234)?)
+        assert !disco_candidate(std.sys.SocketAddr.parse_ip(ip, 0)?)
+    }
+}

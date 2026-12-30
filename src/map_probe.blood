@@ -32,20 +32,32 @@ priv struct MapProbe {
     tx: Vec<u8>
 }
 
-// Limit probe fan-out. Untrusted maps cannot direct probes at private networks.
-priv fn map_send(fd: std.os.Fd, values: [RelayRegion]) -> Vec<MapProbe>
+// Only race literal public destinations. In particular a mapped IPv4
+// address must never bypass the IPv4 private-network filter.
+priv fn map_target(n: Relay, v6: bool) -> Option<std.sys.SocketAddr> {
+    if n.STUNPort < 0 || n.STUNPort > 65535 { return .None }
+    let port: u16 = if n.STUNPort == 0 { 3478 } else { n.STUNPort.to_u16() }
+    if v6 {
+        let .Ok(ip) = try std.sys.Ipv6Addr.parse(n.IPv6) else { return .None }
+        if ip.octets()[0] & 224 != 32 || http.is_private(n.IPv6) { return .None }
+        return .Some(std.sys.SocketAddr.v6(ip, port))
+    }
+    let .Ok(ip) = try std.sys.Ipv4Addr.parse(n.IPv4) else { return .None }
+    if http.is_private(n.IPv4) { return .None }
+    .Some(std.sys.SocketAddr.v4(ip, port))
+}
+
+priv fn map_send(paths: Vec<DirectSocket>, values: [RelayRegion]) -> Vec<MapProbe>
         needs { std.sys.Net, std.sys.Random } {
     let probes: Vec<MapProbe> = []
     for i in 0..values.len() {
-        if probes.len() == 64 { break }
-        let n = values[i].Nodes[0]
-        if n.STUNPort < 0 || http.is_private(n.IPv4) { continue }
-        let port: u16 = if n.STUNPort == 0 { 3478 } else { n.STUNPort.to_u16() }
-        let .Ok(ip) = try std.sys.Ipv4Addr.parse(n.IPv4) else { continue }
-        let addr = std.sys.SocketAddr.v4(ip, port)
-        let .Ok(tx) = try std.sys.Random.bytes(12) else { break }
-        let .Ok(sent) = try std.sys.Net.send_to(fd, addr, map_request(tx)) else { continue }
-        if sent == 40 { probes.push(MapProbe { addr: addr, index: i, tx: tx }) }
+        if values[i].Nodes.is_empty() { continue }
+        for socket in paths.view_linear() {
+            if probes.len() == 64 { return probes }
+            let .Some(addr) = map_target(values[i].Nodes[0], socket.v6) else { continue }
+            let .Ok(tx) = try std.sys.Random.bytes(12) else { return probes }
+            if send_direct(paths, addr, map_request(tx)) { probes.push(MapProbe { addr, index: i, tx }) }
+        }
     }
     probes
 }
@@ -54,17 +66,18 @@ priv fn map_close(mut p: std.sys.Poller) needs { std.sys.Poll } {
     std.sys.Poll.close(mut p) ?? ()
 }
 
-// Race one binding request per region and take the first matching response.
+// Race one binding request per available family per region and take the first matching response.
 // No UDP replies means the caller falls back to another bootstrap choice.
 priv fn map_race(values: [RelayRegion]) -> Option<u64>
         needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { std.sys.IoError } {
-    let fd = std.sys.bind_udp(std.sys.SocketAddr.unspecified(0))?
-    defer std.sys.Net.close_quiet(move fd)
-    std.sys.Net.set_nonblocking(fd, true)?
+    let paths = open_paths(false)
+    defer paths.drain_with { move socket => socket.close() }
     let p = std.sys.Poll.open()?
     defer map_close(mut p)
-    std.sys.Poll.register_fd(mut p, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
-    let probes = map_send(fd, values)
+    for i in 0..paths.len_linear() {
+        std.sys.Poll.register_fd(mut p, paths.view_linear()[i].fd.borrow(), std.sys.Token { raw: i + 1 }, std.sys.Interest.of(.Readable))?
+    }
+    let probes = map_send(paths, values)
     if probes.is_empty() { return .None }
     let events: Vec<std.sys.PollEvent> = []
     let rx = std.bytes.Bytes.new()
@@ -74,10 +87,12 @@ priv fn map_race(values: [RelayRegion]) -> Option<u64>
         if now >= deadline { break }
         events.clear()
         if std.sys.Poll.wait(mut p, mut events, .Some(deadline - now))? == 0 { break }
-        rx.clear()
-        let info = std.sys.Net.recv_from(fd, mut rx, 1024)?
-        for probe in probes {
-            if probe.addr == info.addr && map_reply(rx.view_of(), probe.tx) { return .Some(probe.index) }
+        for socket in paths.view_linear() {
+            rx.clear()
+            let .Ok(info) = try std.sys.Net.recv_from(socket.fd, mut rx, 1024) else { continue }
+            for probe in probes {
+                if probe.addr == info.addr && map_reply(rx.view_of(), probe.tx) { return .Some(probe.index) }
+            }
         }
     }
     .None

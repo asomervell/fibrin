@@ -8,13 +8,11 @@ priv fn Peer.control(p: Peer, l: Local, mut link: Link, dest: Option<std.sys.Soc
 
 priv fn Peer.probe(mut p: Peer, l: Local, mut link: Link, ep: std.sys.SocketAddr, now: u64)
         needs { std.sys.Net, std.sys.Random } fails { Error } {
-    let .V4(ip) = ep.ip() else { return }
-    let octets = ip.octets()
-    if ep.port() == 0 || octets[0] == 0 || octets[0] >= 224 || octets[0] == 127 || octets[3] == 255 { return }
+    if !disco_candidate(ep) || !link.accepts(ep) { return }
     for probe in p.probes {
         if probe.endpoint == ep && probe.expires > now { return }
     }
-    if p.probes.len() >= 16 { return }
+    if p.probes.len() >= DIRECT_PROBES { return }
     let tx = fresh(12)?
     p.control(l, mut link, .Some(ep), .Ping(tx.clone(), std.slice.to_vec(l.node)))?
     p.probes.push(Probe { endpoint: ep, tx: tx, expires: now + 3000, retry_at: now + 150 })
@@ -93,7 +91,8 @@ fn Peer.maintain(mut p: Peer, l: Local, mut link: Link, now: u64)
     if !link.relay_only { p.retry_probes(l, mut link, now)? }
     if !link.relay_only && now >= p.last_advert {
         p.last_advert = now + 4000
-        if !l.endpoints.is_empty() { p.control(l, mut link, .None, .CallMeMaybe(l.endpoints.clone()))? }
+        let candidates = l.candidates(now)
+        if !candidates.is_empty() { p.control(l, mut link, .None, .CallMeMaybe(candidates))? }
         if p.direct is .Some(ep) {
             if now >= p.last_direct + 12000 { p.direct = .None }
             else { p.probe(l, mut link, ep, now)? }
