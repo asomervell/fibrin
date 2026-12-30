@@ -1,0 +1,222 @@
+namespace fibrin
+
+// Copyright (c) Tailscale Inc & contributors
+// SPDX-License-Identifier: BSD-3-Clause
+// Standalone Blood counterpart of cmd/tailcat/tailcat.go at 755f7077.
+struct Cli {
+    command: str = "serve"
+    address: str = ""
+    port: u16 = 1
+    key: str = ""
+    allow: str = ""
+    spec: str = ""
+    bind: str = "127.0.0.1"
+    timeout_ms: u64 = 10000
+    until_direct: bool = false
+    psk: bool = true
+    explicit_psk: bool = false
+    hybrid: bool = true
+    relay: str = ""
+    perf: Vec<str> = []
+    listen: str = ""
+    full_address: bool = false
+    json: bool = false
+    advertise: str = ""
+    udp: bool = false
+    derpmap_url: str = ""
+    region_id: i64 = -1
+    client: bool = false
+    force: bool = false
+    list_keys: bool = false
+    delete_key: bool = false
+}
+
+priv fn cli_timeout(s: str) -> Option<u64> {
+    let scale: u64 = 1
+    let width: u64 = 1
+    if s.ends_with("ms") { width = 2 }
+    else if s.ends_with("s") { scale = 1000 }
+    else if s.ends_with("m") { scale = 60000 }
+    else if s.ends_with("h") { scale = 3600000 }
+    else { return .None }
+    let .Some(n) = fwd_decimal(s[0..(s.len() - width)], 86400000 / scale) else { return .None }
+    if n == 0 { return .None }
+    .Some(n * scale)
+}
+
+priv fn cli_allowlist(value: str) -> bool {
+    if value == "none" { return true }
+    for entry in std.text.split(value, ",") {
+        if entry.len() != 72 || !entry.starts_with("nodekey:") { return false }
+        let .Ok(pubkey) = try std.enc.hex_decode_vec(entry[8..]) else { return false }
+        if pubkey == Vec.filled<u8>(32, 0) { return false }
+    }
+    true
+}
+
+priv fn cli_string_flag(mut c: Cli, name: str, value: str) -> bool {
+    if value.is_empty() { return false }
+    match name {
+        "--key" => c.key = value.clone(),
+        "--serve" => c.spec = value.clone(),
+        "--derpmap-url" => c.derpmap_url = value.clone(),
+        "--listen" => c.listen = value.clone(),
+        "--bind" => c.bind = value.clone(),
+        "--allow" => {
+            if !cli_allowlist(value) { return false }
+            c.allow = std.text.ascii_lower_str(value)
+        },
+        "--timeout" => {
+            let .Some(ms) = cli_timeout(value) else { return false }
+            c.timeout_ms = ms
+        },
+        "--advertise" => {
+            if !fwd_ipv4(value) { return false }
+            c.advertise = value.clone()
+        },
+        "--relay" => {
+            let .Ok(host) = try std.sys.SocketAddr.parse(value) else { return false }
+            if host != std.sys.SocketAddr.localhost(host.port()) || host.port() == 0 { return false }
+            c.relay = host.text()
+        },
+        "--region" => {
+            if value == "auto" { c.region_id = -1 }
+            else {
+                let .Some(n) = serve_port(value) else { return false }
+                c.region_id = n.to_i64()
+            }
+        },
+        _ => return false,
+    }
+    true
+}
+
+priv fn cli_bool_flag(mut c: Cli, name: str, value: str) -> bool {
+    let enabled = value == "true" || value == "1"
+    if !enabled && value != "false" && value != "0" { return false }
+    match name {
+        "--json" => c.json = enabled,
+        "--full-address" => c.full_address = enabled,
+        "--client" => c.client = enabled,
+        "--hybrid" => c.hybrid = enabled,
+        "--udp" => c.udp = enabled,
+        "--force" => c.force = enabled,
+        "--list" => c.list_keys = enabled,
+        "--delete" => c.delete_key = enabled,
+        "--until-direct" => c.until_direct = enabled,
+        "--psk" => {
+            c.explicit_psk = true
+            c.psk = enabled
+        },
+        _ => return false,
+    }
+    true
+}
+
+priv fn cli_command(mut c: Cli, pos: Vec<str>) -> bool {
+    if pos.is_empty() { return true }
+    if !c.spec.is_empty() { return false }
+    c.command = pos[0].clone()
+    match c.command {
+        "serve" => {
+            if pos.len() > 1 { c.spec = std.text.join(pos.slice(1, pos.len()), ",") }
+        },
+        "pipe" => return false,
+        "relay" => {
+            if pos.len() > 2 { return false }
+            c.port = 0
+            if pos.len() == 2 {
+                let .Some(p) = fwd_decimal(pos[1], 65535) else { return false }
+                c.port = p.to_u16()
+            }
+        },
+        "help" => return pos.len() <= 2,
+        "version" | "genkey" => return pos.len() == 1,
+        "forward" => {
+            if pos.len() < 3 { return false }
+            c.address = pos[1].clone()
+            c.spec = std.text.join(pos.slice(2, pos.len()), ",")
+        },
+        "socks" => {
+            if pos.len() != 2 { return false }
+            c.address = pos[1].clone()
+            c.port = 0
+            if !c.listen.is_empty() {
+                if fwd_decimal(c.listen, 65535) is .Some(port) { c.port = port.to_u16() }
+                else if (try std.sys.SocketAddr.parse(c.listen)) is .Ok(addr) {
+                    c.bind = addr.ip().text()
+                    c.port = addr.port()
+                } else { c.bind = c.listen.clone() }
+            }
+        },
+        "ping" | "parse" | "perf" => {
+            if pos.len() != 2 { return false }
+            c.address = pos[1].clone()
+        },
+        _ => {
+            if pos.len() > 2 { return false }
+            c.command = "pipe"
+            c.address = pos[0].clone()
+            if pos.len() > 1 {
+                let .Some(port) = serve_port(pos[1]) else { return false }
+                c.port = port.to_u16()
+            }
+        },
+    }
+    true
+}
+
+fn cli_args(args: Vec<str>) -> Option<Cli> {
+    let c = Cli {}
+    let pos: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        i += 1
+        if arg == "-h" || arg == "--help" { return .Some(Cli { command: "help" }) }
+        if arg == "--version" { return .Some(Cli { command: "version" }) }
+        if arg.is_empty() || arg.len() > 65536 { return .None }
+        if !arg.starts_with("-") {
+            pos.push(arg.clone())
+            continue
+        }
+        let parts = std.text.splitn(arg, "=", 2)
+        let name = parts[0]
+        if !seen.insert(name.clone()) { return .None }
+        let flag = if parts.len() == 2 { parts[1].clone() } else { "true" }
+        if name == "--via-derp" || name == "--reverse" || name == "--bidir" ||
+           name == "--interval" || name == "--length" || name == "--parallel" || name == "--time" ||
+           name == "--bitrate" || name == "--bytes" {
+            c.perf.push(arg.clone())
+            continue
+        }
+        if cli_bool_flag(mut c, name, flag) { continue }
+        if parts.len() == 2 {
+            if !cli_string_flag(mut c, name, flag) { return .None }
+        } else {
+            if i == args.len() || args[i].starts_with("-") { return .None }
+            if !cli_string_flag(mut c, name, args[i]) { return .None }
+            i += 1
+        }
+    }
+    if !cli_command(mut c, pos) { return .None }
+    if c.command != "socks" && !c.listen.is_empty() { return .None }
+    if !c.relay.is_empty() {
+        if !c.derpmap_url.is_empty() { return .None }
+        c.derpmap_url = "http://${c.relay}/derpmap.json"
+    }
+    if c.full_address && c.command != "serve" { return .None }
+    if c.json && c.command != "serve" && c.command != "perf" { return .None }
+    if c.command == "perf" {
+        if c.json { c.perf.push("--json") }
+        if c.udp { c.perf.push("--udp") }
+        c.perf.push("--timeout=${c.timeout_ms}ms")
+        if perf_args(c.perf) is .None { return .None }
+    } else if !c.perf.is_empty() { return .None }
+    if c.command != "genkey" && (c.client || c.force || c.list_keys || c.delete_key || seen.contains("--region")) { return .None }
+    if c.command != "serve" && !c.allow.is_empty() { return .None }
+    if c.client && (c.explicit_psk || c.key == "default" || seen.contains("--region")) { return .None }
+    if c.command == "genkey" && (c.delete_key && c.list_keys || c.key == "new") { return .None }
+    .Some(c)
+}

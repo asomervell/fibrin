@@ -1,0 +1,61 @@
+namespace fibrin
+
+test "CLI accepts Tailcat client defaults and server forms" {
+    let .Some(server) = cli_args([]) else { assert false
+        return }
+    assert server.command == "serve" && server.spec == "" && server.hybrid && server.psk
+    let .Some(client) = cli_args(["--key=new", "--derpmap-url=none", "tcaddr", "8080"]) else { assert false
+        return }
+    assert client.command == "pipe" && client.address == "tcaddr" && client.port == 8080
+    let .Some(serve) = cli_args(["--serve=443", "--relay=127.0.0.1:4567", "--advertise=10.0.0.1", "--psk=false"]) else { assert false
+        return }
+    assert serve.command == "serve" && serve.spec == "443" && !serve.psk
+    let .Some(ping) = cli_args(["ping", "--key", "test", "--until-direct", "--timeout=25s", "tcaddr"]) else { assert false
+        return }
+    assert ping.command == "ping" && ping.timeout_ms == 25000 && ping.until_direct && ping.key == "test"
+    let .Some(forward) = cli_args(["forward", "--bind=127.0.0.1", "tcaddr", "0:443"]) else { assert false
+        return }
+    assert forward.command == "forward" && forward.spec == "0:443"
+}
+
+test "CLI refuses invalid values and access lists" {
+    assert cli_args(["--unknown"]) is .None
+    assert cli_args(["--relay=1.2.3.4:0"]) is .None
+    assert cli_args(["--advertise=432.1.2.3"]) is .None
+    assert cli_args(["--timeout=1junk", "ping", "tcaddr"]) is .None
+    assert cli_args(["serve", "--allow="]) is .None
+    assert cli_args(["serve", "--allow=bogus"]) is .None
+    assert cli_args(["--psk="]) is .None
+    assert cli_args(["tcaddr", "0"]) is .None
+    assert cli_args(["tcaddr", "65536"]) is .None
+    assert cli_args(["ping", "a", "b"]) is .None
+    assert cli_args(["genkey", "--client", "--psk=false", "--key=x"]) is .None
+}
+
+test "CLI parses loopback relay, SOCKS and perf options" {
+    let .Some(c) = cli_args(["serve", "--relay=127.0.0.1:5544"]) else { assert false
+        return }
+    assert c.derpmap_url == "http://127.0.0.1:5544/derpmap.json"
+    assert cli_args(["--relay=1.2.3.4:5544"]) is .None
+    assert cli_args(["--relay=127.0.0.1:5544", "--derpmap-url=none"]) is .None
+    let .Some(socks) = cli_args(["socks", "--listen=127.0.0.1:8080", "tcaddr"]) else { assert false
+        return }
+    assert socks.port == 8080 && socks.bind == "127.0.0.1"
+    assert cli_args(["perf", "--udp", "--time=1s", "--json", "tcaddr"]) is .Some(_)
+    assert cli_args(["perf", "--time=-1s", "tcaddr"]) is .None
+    assert cli_args(["ping", "--time=1s", "tcaddr"]) is .None
+}
+
+test "parse reports only the relay fields present in the address" {
+    let relay = Relay { HostName: "localhost", RegionID: 77, DERPPort: 1234, InsecureForTests: true }
+    let regions = pack_regions([RelayRegion { RegionID: 77, Nodes: [relay] }])
+    let text = make_address(disco_test_node(), disco_test_key(), [], true, 0, regions)
+    let .Some(json) = cli_parse(text) else { assert false
+        return }
+    assert !json.contains("RegionID")
+    assert !json.contains("RegionCode")
+    assert !json.contains("PresharedKey")
+    assert !json.contains("STUNPort")
+    let profile = std.json.Cursor.new(json)
+    assert profile.field("Region")?.index(0)?.field("Nodes")?.index(0)?.field("DERPPort")?.as_u64()? == 1234
+}

@@ -1,0 +1,12 @@
+namespace fibrin
+
+test "relay trust is scoped to the address" {
+    provide { std.sys.Host } {
+        let (cfg, host) = derp_cert()?
+        defer cfg.wipe()
+        let trust = derp_tls_config(host, false)?
+        assert trust.roots.len() == 1
+        assert (try derp_tls_config("T", true)) is .Err(.Tls)
+        assert (try derp_tls_config("fibrin-not-a-ca", false)) is .Err(.Tls)
+    }
+}

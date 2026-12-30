@@ -1,0 +1,144 @@
+namespace fibrin
+
+priv fn streams_test_route(mut from: Streams, mut to: Streams, src: [u8], dst: [u8], allow: bool,
+                           now: u64) -> Vec<u64> needs { std.sys.Random } {
+    let opened: Vec<u64> = []
+    for packet in from.outgoing() {
+        assert std.slice.eq(packet.node, dst)
+        let .Some(p) = ip_parse(packet.data) else { assert false
+            return [] }
+        if to.receive(src, p, allow, now) is .Some(id) { opened.push(id) }
+    }
+    opened
+}
+
+test "Streams TCP early writes and FIN retain unread data, notify once and isolate clients" {
+    provide { std.sys.Random.Fixed } {
+        let a = Vec.filled<u8>(32, 1)
+        let b = Vec.filled<u8>(32, 2)
+        let c = Streams.new(a)
+        let s = Streams.new(b)
+        let .Some(id) = c.dial(b, .Tcp, 443, 1) else { assert false
+            return }
+        assert c.writable(id) && !c.ready(id)
+        assert c.send(id, "request")
+        c.finish(id)
+        assert !c.writable(id)
+        c.turn(1)
+        let ids = streams_test_route(mut c, mut s, a, b, true, 2)
+        assert ids.len() == 1
+        let h = ids[0]
+        assert s.node(h) == a && s.port(h) == 443 && s.protocol(h) is .Some(.Tcp)
+        assert s.send(h, "response")
+        s.finish(h)
+        for now in 3..16 {
+            c.turn(now)
+            s.turn(now)
+            assert streams_test_route(mut s, mut c, b, a, false, now).is_empty()
+            assert streams_test_route(mut c, mut s, a, b, true, now).is_empty()
+        }
+        assert s.ready(h) && c.ready(id)
+        assert s.eof(h) && c.eof(id)
+        let .Some(answer) = c.read(id) else { assert false
+            return }
+        assert answer == std.bytes.of_str("response")
+        let .Some(request) = s.read(h) else { assert false
+            return }
+        assert request == std.bytes.of_str("request")
+        assert c.closed(id) && s.closed(h)
+        assert !c.failed(id) && !s.failed(h)
+    }
+}
+
+test "Streams UDP delivers empty datagrams, enforces limits, and revocation drops queued replies" {
+    provide { std.sys.Random.Fixed } {
+        let a = Vec.filled<u8>(32, 1)
+        let b = Vec.filled<u8>(32, 2)
+        let c = Streams.new(a)
+        let s = Streams.new(b)
+        let .Some(id) = c.dial(b, .Udp, 82, 1) else { assert false
+            return }
+        assert c.ready(id)
+        assert c.send(id, []) && c.send(id, "next")
+        assert !c.send(id, Vec.filled<u8>(1233, 6))
+        let ids = streams_test_route(mut c, mut s, a, b, true, 2)
+        assert ids.len() == 1
+        let h = ids[0]
+        assert s.protocol(h) is .Some(.Udp)
+        let .Some(first) = s.read(h) else { assert false
+            return }
+        assert first.is_empty()
+        let .Some(second) = s.read(h) else { assert false
+            return }
+        assert second == std.bytes.of_str("next")
+        assert s.read(h) is .None
+        assert s.send(h, "queued")
+        s.revoke(a)
+        assert s.closed(h) && !s.writable(h) && s.outgoing().is_empty()
+        c.remove(id)
+        assert c.closed(id)
+        let .Some(next) = c.dial(b, .Udp, 82, 3) else { assert false
+            return }
+        assert next > id
+    }
+}
+
+test "Streams resets unauthorized opens and rejects invalid endpoints" {
+    provide { std.sys.Random.Fixed } {
+        let a = Vec.filled<u8>(32, 1)
+        let b = Vec.filled<u8>(32, 2)
+        let c = Streams.new(a)
+        let s = Streams.new(b)
+        assert c.dial([], .Tcp, 1, 0) is .None
+        assert c.dial(b, .Tcp, 0, 0) is .None
+        let .Some(id) = c.dial(b, .Tcp, 80, 1) else { assert false
+            return }
+        c.turn(2)
+        assert streams_test_route(mut c, mut s, a, b, false, 3).is_empty()
+        assert streams_test_route(mut s, mut c, b, a, false, 4).is_empty()
+        assert c.failed(id)
+    }
+}
+
+test "Streams binds packets to the full authenticated key and bounds UDP buffering" {
+    provide { std.sys.Random.Fixed } {
+        let a = Vec.filled<u8>(32, 1)
+        let b = Vec.filled<u8>(32, 2)
+        let other = a.clone()
+        other[31] = 42
+        let s = Streams.new(b)
+        let .Some(packet) = ip_parse(udp_packet(peer_ip(a), peer_ip(b), 3056, 90, "x")) else { assert false
+            return }
+        assert s.receive(b, packet, true, 1) is .None
+        let .Some(id) = s.receive(a, packet, true, 2) else { assert false
+            return }
+        assert s.receive(other, packet, false, 3) is .None
+        let .Some(second) = s.receive(other, packet, true, 4) else { assert false
+            return }
+        assert id != second
+        s.revoke(other)
+        assert s.closed(second) && !s.closed(id)
+        for now in 5..110 { assert s.receive(a, packet, true, now) is .None }
+        for i in 0..64 { assert s.read(id) is .Some(_) }
+        assert s.read(id) is .None
+    }
+}
+
+test "Streams slot pressure, removal and outbox backpressure" {
+    provide { std.sys.Random.Fixed } {
+        let a = Vec.filled<u8>(32, 1)
+        let b = Vec.filled<u8>(32, 2)
+        let s = Streams.new(a)
+        for i in 1..257 { assert s.dial(b, .Udp, i.to_u16(), 1) is .Some(_) }
+        assert s.dial(b, .Udp, 4242, 2) is .None
+        s.remove(4)
+        assert s.closed(4) && s.port(256) == 256
+        let .Some(id) = s.dial(b, .Udp, 4242, 3) else { assert false
+            return }
+        assert id == 257
+        for i in 0..1024 { assert s.send(id, "x") }
+        assert !s.writable(id) && !s.send(id, "overflow")
+        assert s.outgoing().len() == 1024
+        assert s.writable(id)
+    }
+}

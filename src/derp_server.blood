@@ -1,0 +1,176 @@
+// Copyright (c) Tailscale Inc & contributors
+// SPDX-License-Identifier: BSD-3-Clause
+// Private loopback DERP relay speaking the v2 wire format.
+namespace fibrin
+
+pub struct DerpServer {
+    pub port: u16
+    pub host: str
+    pub cert_name: str
+    pub stun_port: u16
+    priv stun: std.os.Fd
+    priv listener: std.os.Fd
+    priv tls_server: tls.TlsServer
+    priv key: [u8; 32]
+    priv peers: Vec<DerpPeer>
+}
+priv struct DerpPeer {
+    wire: DerpWire
+    accepted: u64
+    upgraded: bool = false
+    public_key: Vec<u8> = []
+    keepalive: u64
+}
+priv struct DerpDelivery {
+    dst: Vec<u8>
+    src: Vec<u8>
+    packet: Vec<u8>
+}
+
+pub fn derp_start(port: u16) -> DerpServer needs { std.sys.Net, std.sys.Random, std.sys.Clock } fails { DerpError } {
+    let key = derp_random()?
+    let (cfg, host) = derp_cert()?
+    let srv = tls.TlsServer.from_config(move cfg) catch { _ => fail .Tls }
+    errdefer srv.close()
+    let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions { backlog: 32 }) catch { _ => fail .Io }
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true) catch { _ => fail .Io }
+    let bound = std.sys.Net.local_port(fd) catch { _ => fail .Io }
+    let stun = std.sys.bind_udp(std.sys.SocketAddr.localhost(0)) catch { _ => fail .Io }
+    errdefer std.sys.Net.close_quiet(move stun)
+    std.sys.Net.set_nonblocking(stun, true) catch { _ => fail .Io }
+    let stun_port = std.sys.Net.local_port(stun) catch { _ => fail .Io }
+    let cert_name = derp_pin(host)
+    if cert_name.is_empty() { fail .Tls }
+    DerpServer { port: bound, host, cert_name, stun, stun_port, listener: fd,
+                 tls_server: srv, key, peers: Vec.new_linear<DerpPeer>() }
+}
+
+pub fn DerpServer.close(move s: DerpServer) needs { std.sys.Net } {
+    let DerpServer { port: _, host: _, cert_name: _, stun_port: _, stun, listener, tls_server, key, peers } = move s
+    std.sys.Net.close_quiet(move listener)
+    std.sys.Net.close_quiet(move stun)
+    tls_server.close()
+    std.crypto.Wipe.wipe_in_place(mut key)
+    peers.drain_with { move peer => peer.dispose() }
+}
+
+priv fn DerpPeer.dispose(move p: DerpPeer) needs { std.sys.Net } {
+    let DerpPeer { wire, accepted: _, upgraded: _, public_key: _, keepalive: _ } = move p
+    wire.close()
+}
+
+priv fn DerpServer.accept(mut s: DerpServer, now: u64) needs { std.sys.Net, std.sys.Random } fails { DerpError } {
+    for i in 0..4 {
+        let fd = std.sys.Net.accept_nonblocking(s.listener) catch { e => {
+            if e.kind is .WouldBlock { return }
+            fail .Io
+        } }
+        if s.peers.len_linear() >= 64 {
+            std.sys.Net.close_quiet(move fd)
+            return
+        }
+        let seed = derp_random() catch { err => {
+            std.sys.Net.close_quiet(move fd)
+            fail err
+        } }
+        let wire = derp_socket(move fd, .Server(s.tls_server.handshake(seed)))
+        s.peers.push_linear(DerpPeer { wire, accepted: now, keepalive: now })
+    }
+}
+
+priv fn DerpPeer.identify(mut p: DerpPeer, key: [u8; 32]) needs { std.sys.Net, std.sys.Random } fails { DerpError } {
+    if !p.upgraded {
+        if !derp_headers(mut p.wire.clear, true)? { return }
+        p.wire.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: DERP\r\nConnection: Upgrade\r\n\r\n")?
+        p.wire.frame(1, "DERP🔑", std.crypto.x25519_public(key))?
+        p.upgraded = true
+    }
+    let .Some(f) = derp_frame(mut p.wire.clear)? else { return }
+    if f.kind != 2 || f.body.len() < 72 { fail .Protocol }
+    let pubkey = tls.array32(f.body[0..32])
+    derp_verify(key, pubkey, f.body[32..])?
+    p.wire.frame(3, [], derp_box(key, pubkey, "{\"version\":2}")?)?
+    p.public_key = f.body.slice(0, 32)
+}
+
+priv fn DerpPeer.service(mut p: DerpPeer, key: [u8; 32], now: u64, mut pending: Vec<DerpDelivery>)
+        needs { std.sys.Net, std.sys.Random } fails { DerpError } {
+    p.wire.read()?
+    if p.public_key.is_empty() {
+        if now - p.accepted > 10000000000 { fail .Timeout }
+        if p.wire.ready { p.identify(key)? }
+        if p.public_key.is_empty() { return }
+    }
+    if now - p.keepalive > 30000000000 {
+        p.wire.frame(6, [], [])?
+        p.keepalive = now
+    }
+    for i in 0..64 {
+        let .Some(f) = derp_frame(mut p.wire.clear)? else { return }
+        if f.kind == 4 {
+            if f.body.len() < 32 { fail .Protocol }
+            pending.push(DerpDelivery { dst: f.body.slice(0, 32), src: p.public_key.clone(),
+                                         packet: f.body.slice(32, f.body.len()) })
+        } else if f.kind == 18 && f.body.len() == 8 {
+            p.wire.frame(19, [], f.body)?
+        }
+    }
+}
+
+// Keep startup netcheck local. Bound work so UDP probes cannot starve TLS.
+priv fn derp_stun(socket: std.os.Fd) needs { std.sys.Net } {
+    let data = std.bytes.Bytes.new()
+    for i in 0..8 {
+        data.clear()
+        let .Ok(d) = try std.sys.Net.recv_from(socket, mut data, 1500) else { return }
+        if stun_reply(data.view_of(), d.addr) is .Some(response) {
+            if (try std.sys.Net.send_to(socket, d.addr, response)) is .Err(_) { continue }
+        }
+    }
+}
+
+/// Advance each TLS and DERP session without waiting for the next socket.
+pub fn DerpServer.turn(mut s: DerpServer)
+        needs { std.sys.Net, std.sys.Random, std.sys.Clock } fails { DerpError } {
+    let now = std.sys.Clock.now()
+    derp_stun(s.stun)
+    s.accept(now)?
+    let pending: Vec<DerpDelivery> = []
+    let next = Vec.new_linear<DerpPeer>()
+    while !s.peers.is_empty_linear() {
+        let .Some(p) = s.peers.try_pop() else { break }
+        if (try p.service(s.key, now, mut pending)) is .Err(_) {
+            p.dispose()
+        } else {
+            next.push_linear(move p)
+        }
+    }
+    while !next.is_empty_linear() {
+        let .Some(p) = next.try_pop() else { break }
+        let alive = for message in pending {
+            if message.dst == p.public_key {
+                if (try p.wire.frame(5, message.src, message.packet)) is .Err(_) {
+                    break false
+                }
+            }
+        } else { true }
+        if alive { s.peers.push_linear(move p) } else { p.dispose() }
+    }
+    next.drain_with { move p => p.dispose() }
+}
+
+/// Connect an in-process peer over a real TLS socket while driving both ends.
+pub fn DerpServer.register(mut s: DerpServer, key: [u8; 32]) -> DerpClient
+        needs { std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.TlsRoots } fails { DerpError } {
+    let client = derp_begin(std.sys.SocketAddr.localhost(s.port), s.host, false)?
+    errdefer client.close()
+    let login = DerpLogin {}
+    let timer = std.time.Timer.start()
+    while !derp_login(mut client.wire, mut login, s.host, key)? {
+        if timer.elapsed_ms() >= 8000 { fail .Timeout }
+        s.turn()?
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    client
+}

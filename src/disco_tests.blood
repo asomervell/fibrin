@@ -1,0 +1,67 @@
+// Copyright (c) Tailscale Inc & contributors
+// SPDX-License-Identifier: BSD-3-Clause
+// Wire examples from tailscale.com/disco/disco_test.go at 8610e7cc655a.
+namespace fibrin
+
+test "disco private key matches the Tailcat HMAC domain and clamping" {
+    let node = [0u8; 32]
+    for i in 0..32 { node[i] = i.to_u8() }
+    assert std.enc.hex_str(disco_private(node)) == "586a55ca01992289bc4cf4d6f738e00b4c175fe61be2dcdc576f8dd11ff42b5a"
+}
+
+test "disco legacy and current pings, padded packets and network byte order" {
+    let tx = std.enc.hex_decode_vec("0102030405060708090a0b0c")?
+    let legacy = std.enc.hex_decode_vec("01000102030405060708090a0b0c")?
+    let node = std.enc.hex_decode_vec("0001020000000000000000000000000000000000000000000000000000001e1f")?
+    let padded = legacy.clone()
+    padded.push_bytes([0u8; 48])
+    assert disco_encode(.Ping(tx.clone(), [])) == .Some(legacy.clone())
+    assert disco_decode(padded) == .Some(.Ping(tx.clone(), []))
+    let ping = legacy.clone()
+    ping.push_bytes(node)
+    assert disco_encode(.Ping(tx.clone(), node.clone())) == .Some(ping.clone())
+    ping.push_bytes([0u8; 3])
+    assert disco_decode(ping) == .Some(.Ping(tx.clone(), node.clone()))
+    let src = std.sys.SocketAddr.parse("2.3.4.5:1234")?
+    let pong = std.enc.hex_decode_vec("02000102030405060708090a0b0c00000000000000000000ffff0203040504d2")?
+    assert disco_encode(.Pong(tx.clone(), src)) == .Some(pong.clone())
+    assert disco_decode(pong) == .Some(.Pong(tx.clone(), src))
+    let addrs: Vec<std.sys.SocketAddr> = [std.sys.SocketAddr.parse("1.2.3.4:567")?, std.sys.SocketAddr.parse("[2001::3456]:789")?]
+    let invite = std.enc.hex_decode_vec("030000000000000000000000ffff010203040237200100000000000000000000000034560315")?
+    assert disco_encode(.CallMeMaybe(addrs.clone())) == .Some(invite.clone())
+    assert disco_decode(invite) == .Some(.CallMeMaybe(addrs.clone()))
+}
+
+test "disco encrypted wrapper authenticates the expected remote and payload" {
+    let alice = disco_private([3u8; 32])
+    let bob = disco_private([9u8; 32])
+    let a = std.crypto.x25519_public(alice)
+    let b = std.crypto.x25519_public(bob)
+    let nonce = [7u8; 24]
+    let tx = Vec.filled<u8>(12, 2)
+    let .Some(packet) = disco_seal(alice, b, nonce, .Ping(tx.clone(), [])) else {
+        assert false
+        return
+    }
+    assert packet.len() == 92
+    assert std.enc.hex_str(packet[0..6]) == "5453f09f92ac"
+    assert disco_source(packet) == .Some(a)
+    assert disco_open(bob, a, packet) == .Some(.Ping(tx.clone(), []))
+    assert disco_open(bob, b, packet) is .None
+    for i in 0..packet.len() { assert disco_open(bob, a, packet[0..i]) is .None }
+    for i in [0u64, 6, 38, 62, 78] {
+        packet[i] ^= 1
+        assert disco_open(bob, a, packet) is .None
+        packet[i] ^= 1
+    }
+}
+
+test "disco ignores unknown or truncated messages" {
+    assert disco_decode([0u8; 2]) is .None
+    assert disco_decode([1u8; 13]) is .None
+    assert disco_decode([2u8; 31]) is .None
+    assert disco_decode([3, 0, 0]) == .Some(.CallMeMaybe([]))
+    assert disco_decode([3, 1]) == .Some(.CallMeMaybe([]))
+    assert disco_encode(.Ping([], [])) is .None
+    assert disco_encode(.Ping(Vec.filled<u8>(12, 0), [1])) is .None
+}

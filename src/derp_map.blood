@@ -1,0 +1,73 @@
+namespace fibrin
+
+// Loopback-only map service for clients that need to discover the local
+// relay before they can publish an address. The map carries no peer keys.
+priv struct DerpMapConn { fd: std.os.Fd, request: std.bytes.Bytes, started: u64 }
+
+// Tailscale treats a non-address IPv6 field as disabled. This IPv4-only
+// relay uses it for the pinned leaf. CertName is the stock SHA-256 pin.
+priv fn derp_map_body(s: DerpServer) -> str {
+    let node = "{\"Name\":\"1a\",\"RegionID\":1,\"HostName\":\"relay.fibrin.test\",\"IPv4\":\"127.0.0.1\",\"IPv6\":\"${s.host}\",\"STUNPort\":${s.stun_port},\"DERPPort\":${s.port},\"CertName\":\"${s.cert_name}\"}"
+    "{\"Regions\":{\"1\":{\"RegionID\":1,\"RegionCode\":\"local\",\"RegionName\":\"Loopback\",\"Nodes\":[$node]}}}"
+}
+
+priv fn DerpMapConn.done(mut c: DerpMapConn, response: str, now: u64) -> bool needs { std.sys.Net } {
+    if now - c.started >= 2000000000 || c.request.len() >= 8192 { return true }
+    let n = std.sys.Net.recv_upto(c.fd, mut c.request, 8192 - c.request.len()) catch { e => return !(e.kind is .WouldBlock) }
+    if n == 0 { return true }
+    if std.bytes.find(c.request.view_of(), 0, c.request.len(), "\r\n\r\n") == c.request.len() { return false }
+    let .Ok(text) = try c.request.to_str() else { return true }
+    if text.starts_with("GET /derpmap.json HTTP/1.1\r\n") {
+        std.sys.Net.send(c.fd, response) ?? ()
+    }
+    true
+}
+
+priv fn DerpMapConn.dispose(move c: DerpMapConn) needs { std.sys.Net } {
+    let DerpMapConn { fd, request: _, started: _ } = move c
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn derp_map_turn(listener: std.os.Fd, mut clients: Vec<DerpMapConn>, response: str)
+        needs { std.sys.Net, std.sys.Clock } fails { DerpError } {
+    let now = std.sys.Clock.now()
+    match try std.sys.Net.accept_nonblocking(listener) {
+        .Ok(fd) => {
+            if clients.len_linear() >= 16 {
+                std.sys.Net.close_quiet(move fd)
+            } else {
+                clients.push_linear(DerpMapConn { fd, request: std.bytes.Bytes.new(), started: now })
+            }
+        }
+        .Err(e) => { if !(e.kind is .WouldBlock) { fail .Io } }
+    }
+    let keep = Vec.new_linear<DerpMapConn>()
+    while !clients.is_empty_linear() {
+        let .Some(c) = clients.try_pop() else { break }
+        if c.done(response, now) { c.dispose() } else { keep.push_linear(move c) }
+    }
+    while !keep.is_empty_linear() {
+        let .Some(c) = keep.try_pop() else { break }
+        clients.push_linear(move c)
+    }
+    keep.drain_with { move c => c.dispose() }
+}
+
+pub fn derp_serve(port: u16) needs { std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { DerpError } {
+    let s = derp_start(port)?
+    defer s.close()
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 16 }) catch { _ => fail .Io }
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true) catch { _ => fail .Io }
+    let local = std.sys.Net.local_port(listener) catch { _ => fail .Io }
+    let data = derp_map_body(s)
+    let response = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${data.len()}\r\nConnection: close\r\n\r\n$data"
+    let clients = Vec.new_linear<DerpMapConn>()
+    defer clients.drain_with { move c => c.dispose() }
+    std.sys.Stdio.write_out("DERP ${s.port} ${s.host} $local\n") catch { _ => fail .Io }
+    while true {
+        s.turn()?
+        derp_map_turn(listener, mut clients, response)?
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+}

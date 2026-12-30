@@ -1,0 +1,113 @@
+// Copyright (c) Tailscale Inc & contributors
+// SPDX-License-Identifier: BSD-3-Clause
+// DERP v2 authenticated login and packet forwarding, tailscale.com/derp.
+namespace fibrin
+
+pub struct DerpClient { priv wire: DerpWire }
+@derive(Copy)
+priv struct DerpLogin { step: u8 = 0, peer: [u8; 32] = [0; 32] }
+
+priv fn derp_random() -> [u8; 32] needs { std.sys.Random } fails { DerpError } {
+    let v = std.sys.Random.bytes(32) catch { _ => fail .Random }
+    defer v.zeroize()
+    tls.array32(v)
+}
+
+priv fn derp_box(secret: [u8; 32], remote: [u8; 32], message: str) -> Vec<u8>
+        needs { std.sys.Random } fails { DerpError } {
+    let nonce = std.sys.Random.bytes(24) catch { _ => fail .Random }
+    let .Some(sealed) = box_seal(secret, remote, nonce, message) else { fail .Protocol }
+    nonce.push_bytes(sealed)
+    nonce
+}
+
+priv fn derp_verify(secret: [u8; 32], remote: [u8; 32], envelope: [u8]) fails { DerpError } {
+    if envelope.len() < 40 || envelope.len() > 8192 { fail .Protocol }
+    let .Some(info) = box_open(secret, remote, envelope[0..24], envelope[24..]) else { fail .Protocol }
+    let .Ok(field) = try std.json.Cursor.new(info).field("version") else { fail .Protocol }
+    let .Ok(version) = try field.as_u64() else { fail .Protocol }
+    if version != 2 { fail .Protocol }
+}
+
+priv fn derp_begin(ip: std.sys.SocketAddr, host: str, insecure_test: bool) -> DerpClient
+        needs { std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.TlsRoots } fails { DerpError } {
+    if host.is_empty() || host.contains("\n") || host.contains("\r") { fail .Protocol }
+    let cfg = derp_tls_config(host, insecure_test)?
+    let seed = derp_random()?
+    let fd = std.sys.Net.connect(ip, .Some(std.os.Timespec { sec: 5, nsec: 0 })) catch { _ => fail .Io }
+    if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(_) {
+        std.sys.Net.close_quiet(move fd)
+        fail .Io
+    }
+    let hs = tls.TlsHandshake.client(move cfg, seed, std.sys.Clock.wall())
+    DerpClient { wire: derp_socket(move fd, .Client(hs)) }
+}
+
+priv fn derp_login(mut w: DerpWire, mut l: DerpLogin, host: str, key: [u8; 32]) -> bool
+        needs { std.sys.Net, std.sys.Random } fails { DerpError } {
+    w.read()?
+    if !w.ready { return false }
+    if l.step == 0 {
+        let authority = if host.starts_with("fibrin-") { "relay.fibrin.test" } else { host.clone() }
+        w.write("GET /derp HTTP/1.1\r\nHost: $authority\r\nUpgrade: DERP\r\nConnection: Upgrade\r\n\r\n")?
+        l.step = 1
+    }
+    if l.step == 1 {
+        if !derp_headers(mut w.clear, false)? { return false }
+        l.step = 2
+    }
+    let .Some(frame) = derp_frame(mut w.clear)? else { return false }
+    if l.step == 2 {
+        if frame.kind != 1 || frame.body.len() < 40 || !std.slice.eq(frame.body[0..8], "DERP🔑") { fail .Protocol }
+        l.peer = tls.array32(frame.body[8..40])
+        let boxed = derp_box(key, l.peer, "{\"version\":2,\"CanAckPings\":true}")?
+        w.frame(2, std.crypto.x25519_public(key), boxed)?
+        l.step = 3
+        return false
+    }
+    if frame.kind != 3 { fail .Protocol }
+    derp_verify(key, l.peer, frame.body)?
+    w.frame(7, [], [1])?
+    true
+}
+
+pub fn derp_connect(ip: std.sys.SocketAddr, host: str, insecure_test: bool, key: [u8; 32]) -> DerpClient
+        needs { std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.TlsRoots } fails { DerpError } {
+    let client = derp_begin(ip, host, insecure_test)?
+    errdefer client.close()
+    let login = DerpLogin {}
+    let timer = std.time.Timer.start()
+    while !derp_login(mut client.wire, mut login, host, key)? {
+        if timer.elapsed_ms() >= 8000 { fail .Timeout }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    client
+}
+
+pub fn DerpClient.close(move c: DerpClient) needs { std.sys.Net } {
+    let DerpClient { wire } = move c
+    wire.close()
+}
+
+pub fn DerpClient.send(mut c: DerpClient, dst: [u8], packet: [u8]) needs { std.sys.Net } fails { DerpError } {
+    if dst.len() != 32 || packet.len() > 65536 { fail .Protocol }
+    c.wire.frame(4, dst, packet)?
+}
+
+pub fn DerpClient.poll(mut c: DerpClient) -> Option<DerpPacket> needs { std.sys.Net } fails { DerpError } {
+    for i in 0..16 {
+        let frame = derp_frame(mut c.wire.clear)?
+        if frame.is_none() {
+            c.wire.read()?
+            frame = derp_frame(mut c.wire.clear)?
+        }
+        let .Some(f) = frame else { return .None }
+        if f.kind == 5 {
+            if f.body.len() < 32 { fail .Protocol }
+            return .Some(DerpPacket { source: f.body.slice(0, 32), data: f.body.slice(32, f.body.len()) })
+        }
+        if f.kind == 18 && f.body.len() == 8 { c.wire.frame(19, [], f.body)? }
+        if f.kind == 21 { fail .Closed }
+    }
+    .None
+}

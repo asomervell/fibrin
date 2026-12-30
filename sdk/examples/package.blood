@@ -1,5 +1,0 @@
-Package {
-    name: "roundtrip"
-    entry: "roundtrip.main"
-    deps: [ Dep { name: "fibrin", source: .Path { path: "../fibrin" }, allow_ffi: true } ]
-}

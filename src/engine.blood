@@ -1,0 +1,189 @@
+namespace fibrin
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Error { Invalid, Denied, Timeout, Random, Network, Handshake, Closed, Limit, Unavailable, Cancelled }
+
+fn fresh(n: u64) -> Vec<u8> needs { std.sys.Random } fails { Error } {
+    std.sys.Random.bytes(n) catch { _ => fail .Random }
+}
+
+fn random_id() -> u32 needs { std.sys.Random } fails { Error } {
+    let n = std.bytes.load_u32_le(fresh(4)?, 0)
+    if n == 0 { return 1 }
+    n
+}
+
+fn clock_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1000000 }
+
+fn tai_now() -> Vec<u8> needs { std.sys.Clock } {
+    let n = std.sys.Clock.wall().ns.to_u64()
+    let stamp: Vec<u8> = []
+    stamp.push_u64_be(0x400000000000000a + n / 1000000000)
+    stamp.push_u32_be((n % 1000000000).to_u32() & 0xff000000)
+    stamp
+}
+
+fn as_key(bytes: [u8]) -> [u8; 32] {
+    let key = [0u8; 32]
+    if bytes.len() == 32 { let _ = std.slice.copy_bytes(mut key, bytes) }
+    key
+}
+
+struct Probe {
+    endpoint: std.sys.SocketAddr
+    tx: Vec<u8>
+    expires: u64
+    retry_at: u64
+    delay: u64 = 150
+}
+
+struct Peer {
+    node: Vec<u8>
+    disco: [u8; 32]
+    instance: Vec<u8> = []
+    stamp: Vec<u8> = []
+    direct: Option<std.sys.SocketAddr> = .None
+    probes: Vec<Probe> = []
+    pending: Vec<WgInitiation> = []
+    sessions: Vec<WgSession> = []
+    staged: Vec<WgSession> = []
+    staged_at: u64 = 0
+    initiated: u64 = 0
+    established: u64 = 0
+    last_rx: u64 = 0
+    last_direct: u64 = 0
+    last_advert: u64 = 0
+    discovered: bool = false
+    last_attempt: u64 = 0
+    next_probe: u64 = 0
+}
+
+struct Local {
+    key: [u8; 32]
+    node: [u8; 32]
+    disco: [u8; 32]
+    psk: Vec<u8>
+    client: bool
+    instance: Vec<u8>
+    endpoints: Vec<std.sys.SocketAddr> = []
+}
+
+fn local_identity(key: [u8; 32], psk: [u8], client: bool) -> Local needs { std.sys.Random } fails { Error } {
+    let k = key
+    defer std.mem.volatile_zero(mut k)
+    k[0] &= 248
+    k[31] = (k[31] & 127) | 64
+    Local { key: k, node: std.crypto.x25519_public(k), disco: disco_private(k),
+            psk: std.slice.to_vec(psk), client: client, instance: fresh(8)? }
+}
+
+fn Local.wipe(mut l: Local) {
+    l.psk.zeroize()
+    std.mem.volatile_zero(mut l.key)
+    std.mem.volatile_zero(mut l.disco)
+}
+
+fn Peer.forget(mut p: Peer) {
+    for i in 0..p.sessions.len() { p.sessions[i].wipe() }
+    for i in 0..p.pending.len() { p.pending[i].wipe() }
+    p.sessions.clear()
+    p.discard_staged()
+    p.pending.clear()
+    p.direct = .None
+    p.probes.clear()
+    p.established = 0
+    p.initiated = 0
+    p.discovered = false
+}
+
+fn Peer.start(mut p: Peer, l: Local, now: u64) -> Vec<u8> needs { std.sys.Clock, std.sys.Random } fails { Error } {
+    let seed = fresh(96)?
+    defer seed.zeroize()
+    let .Some(h) = wg_initiate(l.key, p.node, l.psk, random_id()?, tai_now(), seed) else { fail .Handshake }
+    let packet = h.packet.clone()
+    for i in 0..p.pending.len() { p.pending[i].wipe() }
+    p.pending.clear()
+    p.pending.push(h)
+    p.initiated = now
+    packet
+}
+
+fn Peer.install(mut p: Peer, move session: WgSession, now: u64) {
+    for i in 0..p.sessions.len() { p.sessions[i].wipe() }
+    p.sessions.clear()
+    p.sessions.push(session)
+    for i in 0..p.pending.len() { p.pending[i].wipe() }
+    p.pending.clear()
+    p.established = now
+    p.last_rx = now
+}
+
+fn Peer.handshake(mut p: Peer, l: Local, bytes: [u8], now: u64) -> Option<Vec<u8>>
+        needs { std.sys.Random } fails { Error } {
+    if bytes.len() == 1348 && bytes[0] == 1 {
+        if p.last_attempt > 0 && now < p.last_attempt + 20 { return .None }
+        p.last_attempt = now
+        let seed = fresh(64)?
+        defer seed.zeroize()
+        let .Some(reply) = wg_respond(l.key, p.node, l.psk, random_id()?, bytes, seed) else { return .None }
+        if !(std.bytes.cmp(reply.stamp, p.stamp) is .Greater) {
+            reply.session.wipe()
+            return .None
+        }
+        p.stamp = reply.stamp
+        // A response is provisional until a matching transport packet arrives.
+        p.discard_staged()
+        p.staged.push(reply.session)
+        p.staged_at = now
+        return .Some(reply.packet)
+    }
+    if bytes.len() == 1196 && bytes[0] == 2 && !p.pending.is_empty() && now < p.initiated + 5000 {
+        let .Some(session) = wg_finish(p.pending[0], bytes) else { return .None }
+        p.install(session, now)
+        return wg_seal(mut p.sessions[0], [])
+    }
+    .None
+}
+
+fn Peer.discard_staged(mut p: Peer) {
+    for i in 0..p.staged.len() { p.staged[i].wipe() }
+    p.staged.clear()
+}
+
+fn Peer.expire(mut p: Peer, now: u64) {
+    if !p.staged.is_empty() && now >= p.staged_at + 10000 { p.discard_staged() }
+    if !p.sessions.is_empty() && now >= p.established + 180000 {
+        for i in 0..p.sessions.len() { p.sessions[i].wipe() }
+        p.sessions.clear()
+        p.discovered = false
+        p.last_advert = 0
+        p.direct = .None
+    }
+}
+
+fn Peer.accepts_index(p: Peer, index: u32) -> bool {
+    (!p.staged.is_empty() && p.staged[0].local_index == index) ||
+    (!p.sessions.is_empty() && p.sessions[0].local_index == index)
+}
+
+priv fn Peer.open_packet(mut p: Peer, bytes: [u8], now: u64) -> Option<Vec<u8>> {
+    if bytes.len() < 32 { return .None }
+    let index = std.bytes.load_u32_le(bytes, 4)
+    if !p.staged.is_empty() && p.staged[0].local_index == index && now < p.staged_at + 10000 {
+        let .Some(data) = wg_open(mut p.staged[0], bytes) else { return .None }
+        let .Ok(confirmed) = try p.staged.pop() else { return .None }
+        p.install(confirmed, now)
+        return .Some(data)
+    }
+    if p.sessions.is_empty() || now >= p.established + 180000 { return .None }
+    wg_open(mut p.sessions[0], bytes)
+}
+
+fn Peer.decode(mut p: Peer, l: Local, bytes: [u8], now: u64) -> Option<IpPacket> {
+    let .Some(raw) = p.open_packet(bytes, now) else { return .None }
+    p.last_rx = now
+    if raw.is_empty() { return .None }
+    let .Some(packet) = ip_parse(raw) else { return .None }
+    if packet.src != peer_ip(p.node) || packet.dst != peer_ip(l.node) { return .None }
+    .Some(packet)
+}

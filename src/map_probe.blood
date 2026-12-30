@@ -1,0 +1,92 @@
+namespace fibrin
+
+// Copyright (c) Tailscale Inc & contributors
+// SPDX-License-Identifier: BSD-3-Clause
+// STUN framing from tailscale.com/net/stun, RFC 5389.
+priv fn map_request(tx: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(40)
+    b.push_u16_be(1)
+    b.push_u16_be(20)
+    b.push_u32_be(0x2112a442)
+    b.push_bytes(tx)
+    b.push_u16_be(0x8022)
+    b.push_u16_be(8)
+    b.push_str("tailnode")
+    let crc = std.hash.crc32(b.view_of()) ^ 0x5354554e
+    b.push_u16_be(0x8028)
+    b.push_u16_be(4)
+    b.push_u32_be(crc)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn map_reply(data: [u8], tx: [u8]) -> bool {
+    if data.len() < 32 || std.bytes.load_u16_be(data, 0) != 257 { return false }
+    if std.bytes.load_u16_be(data, 2).to_u64() + 20 != data.len() { return false }
+    if std.bytes.load_u32_be(data, 4) != 0x2112a442 { return false }
+    std.crypto.ct_eq(data[8..20], tx)
+}
+
+priv struct MapProbe {
+    addr: std.sys.SocketAddr
+    index: u64
+    tx: Vec<u8>
+}
+
+// Limit probe fan-out. Untrusted maps cannot direct probes at private networks.
+priv fn map_send(fd: std.os.Fd, values: [RelayRegion]) -> Vec<MapProbe>
+        needs { std.sys.Net, std.sys.Random } {
+    let probes: Vec<MapProbe> = []
+    for i in 0..values.len() {
+        if probes.len() == 64 { break }
+        let n = values[i].Nodes[0]
+        if n.STUNPort < 0 || http.is_private(n.IPv4) { continue }
+        let port: u16 = if n.STUNPort == 0 { 3478 } else { n.STUNPort.to_u16() }
+        let .Ok(ip) = try std.sys.Ipv4Addr.parse(n.IPv4) else { continue }
+        let addr = std.sys.SocketAddr.v4(ip, port)
+        let .Ok(tx) = try std.sys.Random.bytes(12) else { break }
+        let .Ok(sent) = try std.sys.Net.send_to(fd, addr, map_request(tx)) else { continue }
+        if sent == 40 { probes.push(MapProbe { addr: addr, index: i, tx: tx }) }
+    }
+    probes
+}
+
+priv fn map_close(mut p: std.sys.Poller) needs { std.sys.Poll } {
+    std.sys.Poll.close(mut p) ?? ()
+}
+
+// Race one binding request per region and take the first matching response.
+// No UDP replies means the caller falls back to another bootstrap choice.
+priv fn map_race(values: [RelayRegion]) -> Option<u64>
+        needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { std.sys.IoError } {
+    let fd = std.sys.bind_udp(std.sys.SocketAddr.unspecified(0))?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    let p = std.sys.Poll.open()?
+    defer map_close(mut p)
+    std.sys.Poll.register_fd(mut p, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let probes = map_send(fd, values)
+    if probes.is_empty() { return .None }
+    let events: Vec<std.sys.PollEvent> = []
+    let rx = std.bytes.Bytes.new()
+    let deadline = std.sys.Clock.now() + 1200000000
+    for i in 0..128 {
+        let now = std.sys.Clock.now()
+        if now >= deadline { break }
+        events.clear()
+        if std.sys.Poll.wait(mut p, mut events, .Some(deadline - now))? == 0 { break }
+        rx.clear()
+        let info = std.sys.Net.recv_from(fd, mut rx, 1024)?
+        for probe in probes {
+            if probe.addr == info.addr && map_reply(rx.view_of(), probe.tx) { return .Some(probe.index) }
+        }
+    }
+    .None
+}
+
+priv fn map_pick(values: [RelayRegion]) -> u64
+        needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random } {
+    if values.len() <= 1 { return 0 }
+    if (try map_race(values)) is .Ok(.Some(index)) { return index }
+    let .Ok(draw) = try std.sys.Random.bytes(8) else { return 0 }
+    std.bytes.load_u64_be(draw, 0) % values.len()
+}

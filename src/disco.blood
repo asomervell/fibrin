@@ -1,0 +1,130 @@
+// Copyright (c) Tailscale Inc & contributors
+// SPDX-License-Identifier: BSD-3-Clause
+// Port of tailscale.com/disco, types/key/disco.go at 8610e7cc655a and
+// discoPrivateForNode from github.com/tailscale/tailcat at 755f7077.
+namespace fibrin
+
+@derive(std.Eq)
+enum DiscoMessage {
+    Ping(Vec<u8>, Vec<u8>),
+    Pong(Vec<u8>, std.sys.SocketAddr),
+    CallMeMaybe(Vec<std.sys.SocketAddr>),
+}
+
+fn disco_private(node_private: [u8; 32]) -> [u8; 32] {
+    let k = std.crypto.hmac_sha256(node_private, "github.com/tailscale/tailcat disco key v1")
+    k[0] &= 248
+    k[31] &= 127
+    k[31] |= 64
+    k
+}
+
+priv fn disco_write_endpoint(mut out: Vec<u8>, addr: std.sys.SocketAddr) {
+    match addr.ip() {
+        .V4(v4) => {
+            out.push_bytes([0u8; 10])
+            out.push_bytes([255u8, 255])
+            out.push_bytes(v4.octets())
+        }
+        .V6(v6) => out.push_bytes(v6.octets()),
+    }
+    out.push_u16_be(addr.port())
+}
+
+priv fn disco_endpoint(p: [u8]) -> std.sys.SocketAddr {
+    let port = std.bytes.load_u16_be(p, 16)
+    if std.crypto.ct_eq(p[0..10], [0u8; 10]) && p[10] == 255 && p[11] == 255 {
+        let addr = std.sys.Ipv4Addr.from_octets([p[12], p[13], p[14], p[15]])
+        return std.sys.SocketAddr.v4(addr, port)
+    }
+    let addr = [0u8; 16]
+    let _ = std.slice.copy_bytes(mut addr, p[0..16])
+    std.sys.SocketAddr.v6(std.sys.Ipv6Addr.from_octets(addr), port)
+}
+
+priv fn disco_encode(message: DiscoMessage) -> Option<Vec<u8>> {
+    let out: Vec<u8> = []
+    match message {
+        .Ping(tx, node) => {
+            if tx.len() != 12 || (!node.is_empty() && node.len() != 32) { return .None }
+            out.push_bytes([1u8, 0])
+            out.push_bytes(tx)
+            if !std.crypto.ct_eq(node, [0u8; 32]) { out.push_bytes(node) }
+        }
+        .Pong(tx, addr) => {
+            if tx.len() != 12 { return .None }
+            out.push_bytes([2u8, 0])
+            out.push_bytes(tx)
+            disco_write_endpoint(mut out, addr)
+        }
+        .CallMeMaybe(addrs) => {
+            if addrs.len() > (65535 - 80) / 18 { return .None }
+            out.push_bytes([3u8, 0])
+            for addr in addrs { disco_write_endpoint(mut out, addr) }
+        }
+    }
+    .Some(out)
+}
+
+priv fn disco_decode(p: [u8]) -> Option<DiscoMessage> {
+    if p.len() < 2 { return .None }
+    if p[0] == 3 {
+        let addrs: Vec<std.sys.SocketAddr> = []
+        // Future versions or partial entries are treated as an empty hint.
+        if p[1] == 0 && (p.len() - 2) % 18 == 0 {
+            for i in 0..((p.len() - 2) / 18) {
+                let start = 2 + i * 18
+                addrs.push(disco_endpoint(p[start..(start + 18)]))
+            }
+        }
+        return .Some(.CallMeMaybe(addrs))
+    }
+    if p.len() < 14 { return .None }
+    let tx: Vec<u8> = []
+    tx.push_bytes(p[2..14])
+    if p[0] == 1 {
+        let node: Vec<u8> = []
+        if p.len() >= 46 && !std.crypto.ct_eq(p[14..46], [0u8; 32]) {
+            node.push_bytes(p[14..46])
+        }
+        return .Some(.Ping(tx, node))
+    }
+    if p[0] == 2 && p.len() >= 32 {
+        return .Some(.Pong(tx, disco_endpoint(p[14..32])))
+    }
+    .None
+}
+
+/// Unauthenticated routing hint only. Check the expected key with disco_open.
+fn disco_source(packet: [u8]) -> Option<[u8; 32]> {
+    if packet.len() < 62 || packet.len() > 65535 { return .None }
+    if !std.crypto.ct_eq(packet[0..6], "TS💬") { return .None }
+    let src = [0u8; 32]
+    let _ = std.slice.copy_bytes(mut src, packet[6..38])
+    .Some(src)
+}
+
+/// The caller must provide 24 fresh random bytes for each message.
+fn disco_seal(local_disco_private: [u8; 32], remote_disco_public: [u8; 32],
+              nonce: [u8], message: DiscoMessage) -> Option<Vec<u8>> {
+    let .Some(plain) = disco_encode(message) else { return .None }
+    let .Some(sealed) = box_seal(local_disco_private, remote_disco_public, nonce, plain) else { return .None }
+    let out = Vec.with_capacity<u8>(62 + sealed.len())
+    out.push_bytes("TS💬")
+    out.push_bytes(std.crypto.x25519_public(local_disco_private))
+    out.push_bytes(nonce)
+    out.push_bytes(sealed)
+    .Some(out)
+}
+
+/// Bind to the peer's known disco key. Only process CallMeMaybe via DERP.
+/// A pong must match a pending transaction before selecting a new path.
+fn disco_open(local_disco_private: [u8; 32], remote_disco_public: [u8; 32],
+              packet: [u8]) -> Option<DiscoMessage> {
+    let .Some(source) = disco_source(packet) else { return .None }
+    if !std.crypto.ct_eq(source, remote_disco_public) { return .None }
+    let .Some(plain) = box_open(local_disco_private, remote_disco_public, packet[38..62], packet[62..]) else {
+        return .None
+    }
+    disco_decode(plain)
+}

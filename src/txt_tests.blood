@@ -1,0 +1,85 @@
+namespace fibrin
+
+fn txt_test_response() -> Vec<u8> {
+    let packet: Vec<u8> = [
+        18, 52, 129, 128, 0, 1, 0, 1, 0, 0, 0, 0,
+        1, 97, 3, 99, 111, 109, 0, 0, 16, 0, 1,
+        192, 12, 0, 16, 0, 1, 0, 0, 0, 60, 0, 16,
+        10, 116, 97, 105, 108, 99, 97, 116, 61, 116, 99,
+        4, 97, 98, 99, 100
+    ]
+    packet
+}
+
+fn txt_test_missing(packet: [u8], id: u16, name: str) -> bool {
+    let .Some(value) = txt_answer(packet, id, name) else { return true }
+    false
+}
+
+test "TXT query encodes a single recursive IN question" {
+    let query = txt_query(4660, "a.com")
+    let expected: Vec<u8> = [18, 52, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, 97, 3, 99, 111, 109, 0, 0, 16, 0, 1]
+    assert query.len() == expected.len()
+    for i in 0..expected.len() { assert query[i] == expected[i] }
+    assert txt_query(1, "").is_empty()
+    assert txt_query(1, "a..com").is_empty()
+    assert txt_query(1, "-host.com").is_empty()
+}
+
+test "TXT joins segments under a compressed owner" {
+    let packet = txt_test_response()
+    let .Some(value) = txt_answer(packet, 4660, "a.com") else { assert false
+        return }
+    assert value == "tcabcd"
+    assert txt_test_missing(packet, 4661, "a.com")
+    assert txt_test_missing(packet, 4660, "b.com")
+}
+
+test "TXT ignores unrelated owners and rejects duplicate matching records" {
+    let packet = txt_test_response()
+    packet[7] = 2
+    packet.push(1)
+    packet.push(98)
+    packet.push(192)
+    packet.push(14)
+    let original = txt_test_response()
+    for i in 25..original.len() { packet.push(original[i]) }
+    let .Some(value) = txt_answer(packet, 4660, "a.com") else { assert false
+        return }
+    assert value == "tcabcd"
+    packet[52] = 97
+    assert txt_test_missing(packet, 4660, "a.com")
+}
+
+test "TXT rejects truncation and malformed compression or strings" {
+    let packet = txt_test_response()
+    let short: Vec<u8> = []
+    for i in 0..packet.len() {
+        assert txt_test_missing(short, 4660, "a.com")
+        short.push(packet[i])
+    }
+    packet[24] = 23
+    assert txt_test_missing(packet, 4660, "a.com")
+    packet[24] = 255
+    assert txt_test_missing(packet, 4660, "a.com")
+    packet[24] = 12
+    packet[35] = 255
+    assert txt_test_missing(packet, 4660, "a.com")
+}
+
+test "TXT rejects invalid response flags and altered question fields" {
+    let packet = txt_test_response()
+    packet[2] = 1
+    assert txt_test_missing(packet, 4660, "a.com")
+    packet[2] = 131
+    assert txt_test_missing(packet, 4660, "a.com")
+    packet[2] = 129
+    packet[3] = 131
+    assert txt_test_missing(packet, 4660, "a.com")
+    packet[3] = 128
+    packet[20] = 1
+    assert txt_test_missing(packet, 4660, "a.com")
+    packet[20] = 16
+    packet[22] = 3
+    assert txt_test_missing(packet, 4660, "a.com")
+}

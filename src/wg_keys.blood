@@ -1,0 +1,83 @@
+// SPDX-License-Identifier: MIT
+// Copyright (C) 2017-2023 WireGuard LLC. All Rights Reserved.
+// Port of tailscale/wireguard-go fa9c992be7d8 noise-helpers.go and cookie.go.
+namespace fibrin
+
+priv struct WgKdf {
+    first: [u8; 32]
+    second: [u8; 32]
+    third: [u8; 32]
+}
+
+priv fn wg_key(input: [u8]) -> [u8; 32] {
+    let key: [u8; 32] = [0; 32]
+    let _ = std.slice.copy_from(mut key, input)
+    key
+}
+
+priv fn wg_hash(a: [u8], b: [u8]) -> [u8; 32] {
+    let h = std.crypto.Blake2s.new()
+    h.update(a)
+    h.update(b)
+    h.finish()
+}
+
+priv fn wg_hmac(key: [u8; 32], a: [u8], b: [u8]) -> [u8; 32] {
+    let pad: [u8; 64] = [54; 64]
+    defer std.mem.volatile_zero(mut pad)
+    for i in 0..32 { pad[i] = key[i] ^ 54 }
+    let h = std.crypto.Blake2s.new()
+    h.update(pad)
+    h.update(a)
+    h.update(b)
+    let inner = h.finish()
+    defer std.mem.volatile_zero(mut inner)
+    for i in 0..64 { pad[i] = pad[i] ^ 106 }
+    wg_hash(pad, inner)
+}
+
+priv fn wg_kdf(key: [u8; 32], input: [u8]) -> WgKdf {
+    let prk = wg_hmac(key, input, [])
+    defer std.mem.volatile_zero(mut prk)
+    let first = wg_hmac(prk, [], [1])
+    let second = wg_hmac(prk, first, [2])
+    let third = wg_hmac(prk, second, [3])
+    WgKdf { first: first, second: second, third: third }
+}
+
+priv fn wg_mac1(remote: [u8], body: [u8]) -> Option<Vec<u8>> {
+    let .Ok(mac) = try std.crypto.blake2s_keyed(wg_hash("mac1----", remote), body, 16) else { return .None }
+    .Some(mac)
+}
+
+priv fn wg_check_mac(local_public: [u8], packet: [u8]) -> bool {
+    let end = packet.len() - 32
+    let .Some(mac) = wg_mac1(local_public, packet[0..end]) else { return false }
+    std.crypto.ct_eq(mac, packet[end..(end + 16)])
+}
+
+priv fn wg_add_mac(remote: [u8], mut packet: Vec<u8>) -> bool {
+    let .Some(mac) = wg_mac1(remote, packet) else { return false }
+    packet.push_bytes(mac)
+    let zero: [u8; 16] = [0; 16]
+    packet.push_bytes(zero)
+    true
+}
+
+priv fn wg_nonce(counter: u64) -> [u8; 12] {
+    let nonce: [u8; 12] = [0; 12]
+    std.bytes.store_u64_le_slice(mut nonce, 4, counter)
+    nonce
+}
+
+priv fn wg_encrypt(key: [u8; 32], counter: u64, aad: [u8], data: [u8]) -> Option<Vec<u8>> {
+    let out = std.bytes.Bytes.new()
+    let .Ok(_) = try std.crypto.chacha20_poly1305_seal(key, wg_nonce(counter), aad, data, mut out) else { return .None }
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+priv fn wg_decrypt(key: [u8; 32], counter: u64, aad: [u8], data: [u8]) -> Option<Vec<u8>> {
+    let out = std.bytes.Bytes.new()
+    let .Ok(_) = try std.crypto.chacha20_poly1305_open(key, wg_nonce(counter), aad, data, mut out) else { return .None }
+    .Some(std.bytes.Bytes.into_vec(move out))
+}

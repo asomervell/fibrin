@@ -1,0 +1,177 @@
+namespace fibrin
+
+// Copyright (c) Tailscale Inc & contributors
+// SPDX-License-Identifier: BSD-3-Clause
+// cmd/tailcat/perf and internal/perf at 755f7077.
+priv fn perf_private_relay(address: str) -> bool {
+    let .Some(a) = read_address(address) else { return false }
+    let .Some(regions) = unpack_regions(a.regions) else { return false }
+    if regions.is_empty() { return false }
+    for r in regions {
+        for node in r.Nodes {
+            let name = std.text.ascii_lower_str(node.HostName)
+            if name.ends_with(".ipn.dev") || name.ends_with(".tailscale.com") ||
+               name.ends_with(".ipn.dev.") || name.ends_with(".tailscale.com.") { return false }
+        }
+    }
+    true
+}
+
+priv fn perf_setup(mut n: Network, c: PerfOptions) -> PerfRun
+        needs { std.sys.Net, std.sys.Random, std.sys.Clock } fails { Error } {
+    let node = n.remote()
+    let now = clock_ms()
+    let .Some(ctrl) = n.streams.dial(node, .Tcp, perf_port(), now) else { fail .Network }
+    let r = perf_begin(ctrl, c.params, false, now)
+    perf_msg(mut n.streams, ctrl, PerfMessage { r#type: "hello", params: .Some(c.params.clone()) })?
+    let udp = c.params.proto == "udp"
+    let opener: u64 = 0
+    while clock_ms() <= r.deadline {
+        let _ = n.turn()?
+        let at = clock_ms()
+        if n.streams.failed(ctrl) || n.streams.eof(ctrl) { fail .Closed }
+        if perf_next(mut n.streams, ctrl, mut r.input)? is .Some(m) {
+            if m.r#type == "ready" && !r.key.is_empty() {
+                r.started = at
+                r.deadline = at + 630000
+                return r
+            }
+            if m.r#type != "ok" || !r.key.is_empty() || m.id.len() != 16 { fail .Denied }
+            let .Ok(id) = try std.enc.hex_decode_vec(m.id) else { fail .Invalid }
+            r.key = id
+            for i in 0..r.flows.len() {
+                let proto: Protocol = if udp { .Udp } else { .Tcp }
+                let .Some(flow) = n.streams.dial(node, proto, perf_port(), at) else { fail .Network }
+                r.flows[i].id = flow
+                if !udp { perf_msg(mut n.streams, flow, PerfMessage { r#type: "stream", id: m.id.clone(), stream: i })? }
+            }
+        }
+        if udp && at >= opener && !r.key.is_empty() {
+            for i in 0..r.flows.len() {
+                if !n.streams.send(r.flows[i].id, perf_udp(r.key, i, 1, 0, at)) { fail .Network }
+            }
+            opener = at + 200
+        }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    fail .Timeout
+}
+
+@derive(Copy, std.Json)
+priv struct PerfPath { direct: bool }
+@derive(std.Json)
+priv struct PerfReport {
+    path: PerfPath
+    params: PerfParams
+    @std.Json(omit_empty) clientSent: Option<PerfStats>
+    @std.Json(omit_empty) serverSent: Option<PerfStats>
+    @std.Json(omit_empty) serverReceived: Option<PerfStats>
+    @std.Json(omit_empty) clientReceived: Option<PerfStats>
+    @std.Json(omit_empty) rtt: Option<PerfRtt>
+}
+
+priv fn perf_print(s: str) needs { std.sys.Stdio } fails { Error } {
+    std.sys.Stdio.write_out("$s\n") catch { _ => fail .Network }
+}
+
+priv fn perf_summary(label: str, s: PerfStats) -> str {
+    let rate = s.bytes.to_f64() * 8000000000.0 / std.num.max(1u64, s.duration).to_f64()
+    let secs = s.duration.to_f64() / 1000000000.0
+    "$label  ${s.bytes} B in ${secs}s ${rate} bit/s"
+}
+
+priv fn perf_report(r: PerfRun, direct: bool, json: bool) needs { std.sys.Stdio } fails { Error } {
+    if json {
+        let report = PerfReport {
+            path: PerfPath { direct }, params: r.params.clone(),
+            clientSent: if r.send { .Some(r.sent) } else { .None },
+            serverReceived: r.their_rx, serverSent: r.their_tx,
+            clientReceived: if r.receive { .Some(r.got) } else { .None },
+            rtt: if r.rtt.count > 0 { .Some(r.rtt) } else { .None }
+        }
+        perf_print(std.json.encode(report))?
+        return
+    }
+    if r.their_rx is .Some(received) {
+        perf_print(perf_summary("sent", r.sent))?
+        perf_print(perf_summary("received", received))?
+        perf_loss(r.sent, received)?
+    }
+    if r.their_tx is .Some(sent) {
+        perf_print(perf_summary("sent", sent))?
+        perf_print(perf_summary("received", r.got))?
+        perf_loss(sent, r.got)?
+    }
+    if r.rtt.count > 0 {
+        perf_print("rtt under load  min ${r.rtt.min}ns  avg ${r.rtt.avg}ns  max ${r.rtt.max}ns  (${r.rtt.count} samples)")?
+    }
+}
+
+priv fn perf_describe(p: PerfParams) -> str {
+    let proto = if p.proto == "tcp" { "TCP" } else { "UDP" }
+    let dir = if p.dir == "up" { "client -> server" } else if p.dir == "down" { "server -> client" } else { "both directions" }
+    let suffix = if p.streams == 1 { "" } else { "s" }
+    let limit = if p.bytes > 0 { "${p.bytes} B per stream" } else if p.duration % 1000000000 == 0 {
+        "${p.duration / 1000000000}s"
+    } else { "${p.duration / 1000000}ms" }
+    "$proto, $dir, ${p.streams} stream$suffix, $limit"
+}
+
+priv fn perf_loss(sent: PerfStats, got: PerfStats) needs { std.sys.Stdio } fails { Error } {
+    if sent.datagrams == 0 { return }
+    let lost = sent.datagrams - std.num.min(sent.datagrams, got.datagrams)
+    perf_print("UDP  $lost/${sent.datagrams} lost  ${got.reordered} reordered  jitter ${got.jitter}ns")?
+}
+
+fn perf_client(mut n: Network, args: Vec<str>)
+        needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Error } {
+    let .Some(c) = perf_args(args) else { fail .Invalid }
+    let deadline = clock_ms() + c.timeout
+    while !n.ready() || n.direct().is_none() {
+        if clock_ms() >= deadline { break }
+        let _ = n.turn()?
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    if !n.ready() { fail .Timeout }
+    let direct = n.direct().is_some()
+    if n.direct() is .Some(addr) { std.sys.Stdio.eprintln("# path: direct via ${addr.text()}") }
+    else {
+        if !c.via || !perf_private_relay(n.address) {
+            std.sys.Stdio.eprintln("no direct path to the server. --via-derp requires a private relay")
+            fail .Denied
+        }
+        std.sys.Stdio.eprintln("# path: relayed via DERP(private)")
+    }
+    if !c.json { perf_print(perf_describe(c.params))? }
+    let r = perf_setup(mut n, c)?
+    let ping = r.started + 200
+    let progress = r.started
+    let previous: u64 = 0
+    while true {
+        let _ = n.turn()?
+        let now = clock_ms()
+        if perf_step(mut n.streams, mut r, now)? { break }
+        if now >= ping {
+            perf_msg(mut n.streams, r.ctrl, PerfMessage { r#type: "ping", t: now * 1000000 })?
+            ping = now + 200
+        }
+        if !c.json && r.params.interval != 0 && (now - progress) * 1000000 >= r.params.interval {
+            let value = if r.send { r.sent.bytes } else { r.got.bytes }
+            let label = if r.send { "sent" } else { "received" }
+            let speed = (value - previous) * 8000 / std.num.max(1u64, now - progress)
+            let tenths = (now - r.started) / 100
+            perf_print("[  ${tenths / 10}.${tenths % 10}s]  $label  ${value - previous} B  $speed bit/s")?
+            previous = value
+            progress = now
+        }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    for flow in r.flows { n.streams.finish(flow.id) }
+    n.streams.finish(r.ctrl)
+    let drain = clock_ms() + 2000
+    while !n.streams.closed(r.ctrl) && clock_ms() < drain {
+        let _ = n.turn()?
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    perf_report(r, direct, c.json)?
+}

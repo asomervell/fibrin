@@ -1,0 +1,170 @@
+// SPDX-License-Identifier: MIT
+// Copyright (C) 2017-2023 WireGuard LLC. All Rights Reserved.
+// Port of tailscale/wireguard-go fa9c992be7d8 device/noise-protocol.go.
+// Only the hybrid IKhfs+psk2 transcript is supported here.
+namespace fibrin
+
+@derive(Copy)
+priv struct WgTranscript {
+    hash: [u8; 32]
+    chain: [u8; 32]
+}
+
+struct WgInitiation {
+    packet: Vec<u8>
+    local_index: u32
+    local_key: [u8; 32]
+    ephemeral: [u8; 32]
+    kem_key: Vec<u8>
+    psk: [u8; 32]
+    transcript: WgTranscript
+}
+
+struct WgResponse {
+    packet: Vec<u8>
+    stamp: Vec<u8>
+    session: WgSession
+}
+
+fn WgInitiation.wipe(mut s: WgInitiation) {
+    std.mem.volatile_zero(mut s.local_key)
+    std.mem.volatile_zero(mut s.ephemeral)
+    std.mem.volatile_zero(mut s.psk)
+    std.mem.volatile_zero(mut s.transcript.chain)
+    s.kem_key.zeroize()
+    s.kem_key.clear()
+}
+
+priv fn wg_start(responder: [u8]) -> WgTranscript {
+    let chain = std.crypto.blake2s_256("Noise_IKhfs+psk2_25519+MLKEM768_ChaChaPoly_BLAKE2s")
+    let hash = wg_hash(chain, "WireGuard v1 zx2c4 Jason@zx2c4.com")
+    WgTranscript { chain: chain, hash: wg_hash(hash, responder) }
+}
+
+priv fn wg_mix_ephemeral(mut t: WgTranscript, ephemeral: [u8]) {
+    t.hash = wg_hash(t.hash, ephemeral)
+    t.chain = wg_kdf(t.chain, ephemeral).first
+}
+
+priv fn wg_mix_dh(mut t: WgTranscript, private_key: [u8; 32], public_key: [u8; 32]) -> Option<[u8; 32]> {
+    let .Ok(shared) = try std.crypto.x25519_shared(private_key, public_key) else { return .None }
+    defer std.mem.volatile_zero(mut shared)
+    let keys = wg_kdf(t.chain, shared)
+    t.chain = keys.first
+    .Some(keys.second)
+}
+
+priv fn wg_mix_psk(mut t: WgTranscript, psk: [u8; 32]) -> [u8; 32] {
+    let keys = wg_kdf(t.chain, psk)
+    t.chain = keys.first
+    t.hash = wg_hash(t.hash, keys.second)
+    keys.third
+}
+
+priv fn wg_append(mut packet: Vec<u8>, mut t: WgTranscript, key: [u8; 32], nonce: u64, data: [u8]) -> bool {
+    let .Some(cipher) = wg_encrypt(key, nonce, t.hash, data) else { return false }
+    t.hash = wg_hash(t.hash, cipher)
+    packet.push_bytes(cipher)
+    true
+}
+
+priv fn wg_read(mut t: WgTranscript, key: [u8; 32], nonce: u64, data: [u8]) -> Option<Vec<u8>> {
+    let .Some(plain) = wg_decrypt(key, nonce, t.hash, data) else { return .None }
+    t.hash = wg_hash(t.hash, data)
+    .Some(plain)
+}
+
+priv fn wg_inputs(local: [u8], remote: [u8], psk: [u8]) -> bool {
+    local.len() == 32 && remote.len() == 32 && (psk.is_empty() || psk.len() == 16 || psk.len() == 32)
+}
+
+/// Caller supplies fresh OS entropy for the private X25519 scalar and ML-KEM seed
+/// on each initiation. The timestamp must be a 12-byte TAI64N value.
+fn wg_initiate(local: [u8], remote: [u8], psk: [u8], index: u32, stamp: [u8], entropy: [u8]) -> Option<WgInitiation> {
+    if !wg_inputs(local, remote, psk) || stamp.len() != 12 || entropy.len() < 96 { return .None }
+    let ephemeral = wg_key(entropy[0..32])
+    let ep = std.crypto.x25519_public(ephemeral)
+    let packet: Vec<u8> = []
+    packet.push_u32_le(1)
+    packet.push_u32_le(index)
+    packet.push_bytes(ep)
+    let t = wg_start(remote)
+    wg_mix_ephemeral(mut t, ep)
+    let .Some(es) = wg_mix_dh(mut t, ephemeral, wg_key(remote)) else { return .None }
+    defer std.mem.volatile_zero(mut es)
+    let .Some(kem) = kem_generate(entropy[32..96]) else { return .None }
+    if !wg_append(mut packet, mut t, es, 0, kem.public_key) { return .None }
+    let local_key = wg_key(local)
+    if !wg_append(mut packet, mut t, es, 1, std.crypto.x25519_public(local_key)) { return .None }
+    let .Some(ss) = wg_mix_dh(mut t, local_key, wg_key(remote)) else { return .None }
+    defer std.mem.volatile_zero(mut ss)
+    if !wg_append(mut packet, mut t, ss, 0, stamp) || !wg_add_mac(remote, mut packet) { return .None }
+    .Some(WgInitiation {
+        packet: packet, local_index: index, local_key: local_key, ephemeral: ephemeral,
+        kem_key: kem.private_key, psk: wg_key(psk), transcript: t,
+    })
+}
+
+/// Only a previously admitted peer key is accepted. The caller must check stamp
+/// against the last accepted timestamp for that key before sending the response.
+fn wg_respond(local: [u8], remote: [u8], psk: [u8], index: u32, packet: [u8], entropy: [u8]) -> Option<WgResponse> {
+    if !wg_inputs(local, remote, psk) || packet.len() != 1348 || entropy.len() < 64 { return .None }
+    if (std.bytes.load_u32_le(packet, 0) & 2147483647) != 1 { return .None }
+    let local_key = wg_key(local)
+    let lp = std.crypto.x25519_public(local_key)
+    if !wg_check_mac(lp, packet) { return .None }
+    let re = wg_key(packet[8..40])
+    let t = wg_start(lp)
+    wg_mix_ephemeral(mut t, re)
+    let .Some(es) = wg_mix_dh(mut t, local_key, re) else { return .None }
+    defer std.mem.volatile_zero(mut es)
+    let .Some(ek) = wg_read(mut t, es, 0, packet[40..1240]) else { return .None }
+    let .Some(identity) = wg_read(mut t, es, 1, packet[1240..1288]) else { return .None }
+    if !std.crypto.ct_eq(identity, remote) { return .None }
+    let .Some(ss) = wg_mix_dh(mut t, local_key, wg_key(remote)) else { return .None }
+    defer std.mem.volatile_zero(mut ss)
+    let .Some(stamp) = wg_read(mut t, ss, 0, packet[1288..1316]) else { return .None }
+
+    let receiver = std.bytes.load_u32_le(packet, 4)
+    let ephemeral = wg_key(entropy[0..32])
+    defer std.mem.volatile_zero(mut ephemeral)
+    let ep = std.crypto.x25519_public(ephemeral)
+    let out: Vec<u8> = []
+    out.push_u32_le(2)
+    out.push_u32_le(index)
+    out.push_u32_le(receiver)
+    out.push_bytes(ep)
+    wg_mix_ephemeral(mut t, ep)
+    let .Some(ee) = wg_mix_dh(mut t, ephemeral, re) else { return .None }
+    defer std.mem.volatile_zero(mut ee)
+    let .Some(kem) = kem_encapsulate(ek, entropy[32..64]) else { return .None }
+    defer kem.secret.zeroize()
+    if !wg_append(mut out, mut t, ee, 0, kem.ciphertext) { return .None }
+    t.chain = wg_kdf(t.chain, kem.secret).first
+    let .Some(_) = wg_mix_dh(mut t, ephemeral, wg_key(remote)) else { return .None }
+    let key = wg_mix_psk(mut t, wg_key(psk))
+    defer std.mem.volatile_zero(mut key)
+    if !wg_append(mut out, mut t, key, 0, []) || !wg_add_mac(remote, mut out) { return .None }
+    .Some(WgResponse { packet: out, stamp: stamp, session: wg_session(t.chain, index, receiver, false) })
+}
+
+/// Consume the pending initiation exactly once on success and wipe its secrets.
+fn wg_finish(start: WgInitiation, packet: [u8]) -> Option<WgSession> {
+    if packet.len() != 1196 || (std.bytes.load_u32_le(packet, 0) & 2147483647) != 2 { return .None }
+    if std.bytes.load_u32_le(packet, 8) != start.local_index || start.kem_key.is_empty() { return .None }
+    if !wg_check_mac(std.crypto.x25519_public(start.local_key), packet) { return .None }
+    let t = start.transcript
+    let re = wg_key(packet[12..44])
+    wg_mix_ephemeral(mut t, re)
+    let .Some(ee) = wg_mix_dh(mut t, start.ephemeral, re) else { return .None }
+    defer std.mem.volatile_zero(mut ee)
+    let .Some(ct) = wg_read(mut t, ee, 0, packet[44..1148]) else { return .None }
+    let .Some(shared) = kem_decapsulate(start.kem_key, ct) else { return .None }
+    defer shared.zeroize()
+    t.chain = wg_kdf(t.chain, shared).first
+    let .Some(_) = wg_mix_dh(mut t, start.local_key, re) else { return .None }
+    let key = wg_mix_psk(mut t, start.psk)
+    defer std.mem.volatile_zero(mut key)
+    let .Some(_) = wg_read(mut t, key, 0, packet[1148..1164]) else { return .None }
+    .Some(wg_session(t.chain, start.local_index, std.bytes.load_u32_le(packet, 4), true))
+}

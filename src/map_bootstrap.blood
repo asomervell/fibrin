@@ -1,0 +1,6 @@
+namespace fibrin
+
+// FQDNs from https://tailcat.dev/derpmap.json, 2026-12-29.
+// On failure to reach the default HTTPS map, resolve these via DNS and
+// verify the relay certificate normally. No cached IPs or custom maps.
+priv const MAP_BOOTSTRAP: str = r#"{"Regions":{"301":{"RegionID":301,"RegionCode":"nyc","RegionName":"New York City","Nodes":[{"Name":"301a","RegionID":301,"HostName":"tc301a.ipn.dev"}]},"302":{"RegionID":302,"RegionCode":"sfo","RegionName":"San Francisco","Nodes":[{"Name":"302a","RegionID":302,"HostName":"tc302a.ipn.dev"}]},"303":{"RegionID":303,"RegionCode":"fra","RegionName":"Frankfurt","Nodes":[{"Name":"303a","RegionID":303,"HostName":"tc303a.ipn.dev"}]},"304":{"RegionID":304,"RegionCode":"tok","RegionName":"Tokyo","Nodes":[{"Name":"304a","RegionID":304,"HostName":"tc304a.ipn.dev"}]}}}"#

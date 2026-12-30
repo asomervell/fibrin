@@ -1,0 +1,134 @@
+namespace fibrin
+
+// Tailcat carries IPv6 over WireGuard. Use the IPv6 minimum link MTU of
+// 1280 and never require an extension header or fragmentation.
+struct IpPacket {
+    src: Vec<u8>
+    dst: Vec<u8>
+    source: u16
+    target: u16
+    payload: Vec<u8>
+    protocol: u8
+    flags: u8 = 0
+    seq: u32 = 0
+    ack: u32 = 0
+    window: u16 = 0
+    mss: u16 = 1220
+}
+
+priv fn ip_bytes(b: [u8]) -> Vec<u8> {
+    let v: Vec<u8> = []
+    v.push_bytes(b)
+    v
+}
+
+// The IPv6 pseudo-header includes the two addresses, transport length
+// and upper-layer protocol. The checksum field must be zero on transmit.
+priv fn ip_checksum(raw: [u8]) -> u16 {
+    let total = (raw.len() - 40) + raw[6].to_u64()
+    let pos: u64 = 8
+    while pos + 1 < raw.len() {
+        total += std.bytes.load_u16_be(raw, pos).to_u64()
+        pos += 2
+    }
+    if pos < raw.len() { total += raw[pos].to_u64() * 256 }
+    while total > 65535 { total = (total & 65535) + (total >> 16) }
+    (65535 - total).to_u16()
+}
+
+priv fn ip_header(src: [u8], dst: [u8], source: u16, target: u16, len: u16, protocol: u8) -> Vec<u8> {
+    let b = Vec.with_capacity<u8>(40 + len.to_u64())
+    b.push_u32_be(0x60000000)
+    b.push_u16_be(len)
+    b.push(protocol)
+    b.push(64)
+    b.push_bytes(src)
+    b.push_bytes(dst)
+    b.push_u16_be(source)
+    b.push_u16_be(target)
+    b
+}
+
+fn udp_packet(src: [u8], dst: [u8], source: u16, target: u16, data: [u8]) -> Vec<u8> {
+    if src.len() != 16 || dst.len() != 16 || data.len() > 1232 || target == 0 { return [] }
+    let len = (data.len() + 8).to_u16()
+    let b = ip_header(src, dst, source, target, len, 17)
+    b.push_u16_be(len)
+    b.push_u16_be(0)
+    b.push_bytes(data)
+    let sum = ip_checksum(b)
+    if sum == 0 { sum = 65535 }
+    std.bytes.store_u16_be_slice(mut b, 46, sum)
+    b
+}
+
+fn tcp_packet(src: [u8], dst: [u8], source: u16, target: u16, seq: u32,
+              ack: u32, flags: u8, window: u16, data: [u8]) -> Vec<u8> {
+    let header: u64 = if (flags & 2) != 0 { 24 } else { 20 }
+    if src.len() != 16 || dst.len() != 16 || data.len() > 1240 - header { return [] }
+    let b = ip_header(src, dst, source, target, (header + data.len()).to_u16(), 6)
+    b.push_u32_be(seq)
+    b.push_u32_be(ack)
+    b.push((header * 4).to_u8())
+    b.push(flags)
+    b.push_u16_be(window)
+    b.push_u32_be(0)
+    if header == 24 {
+        b.push_u16_be(0x0204)
+        b.push_u16_be(1220)
+    }
+    b.push_bytes(data)
+    let sum = ip_checksum(b)
+    std.bytes.store_u16_be_slice(mut b, 56, sum)
+    b
+}
+
+priv fn tcp_mss(options: [u8]) -> Option<u16> {
+    let pos: u64 = 0
+    let mss: u16 = 1220
+    while pos < options.len() {
+        let kind = options[pos]
+        if kind == 0 { break }
+        if kind == 1 {
+            pos += 1
+            continue
+        }
+        if pos + 2 > options.len() { return .None }
+        let len = options[pos + 1].to_u64()
+        if len < 2 || pos + len > options.len() { return .None }
+        if kind == 2 {
+            if len != 4 { return .None }
+            let cap = std.bytes.load_u16_be(options, pos + 2)
+            if cap == 0 { return .None }
+            if cap < mss { mss = cap }
+        }
+        pos += len
+    }
+    .Some(mss)
+}
+
+// Ignore WireGuard padding after the length declared in the IPv6 header.
+fn ip_parse(raw: [u8]) -> Option<IpPacket> {
+    if raw.len() < 48 || raw[0] >> 4 != 6 || raw[7] == 0 { return .None }
+    let len = std.bytes.load_u16_be(raw, 4).to_u64()
+    let end = len + 40
+    if len < 8 || end > raw.len() || ip_checksum(raw[0..end]) != 0 { return .None }
+    let src = ip_bytes(raw[8..24])
+    let dst = ip_bytes(raw[24..40])
+    let source = std.bytes.load_u16_be(raw, 40)
+    let target = std.bytes.load_u16_be(raw, 42)
+    if target == 0 { return .None }
+    if raw[6] == 17 {
+        if std.bytes.load_u16_be(raw, 44).to_u64() != len || std.bytes.load_u16_be(raw, 46) == 0 { return .None }
+        return .Some(IpPacket { src: src, dst: dst, source: source, target: target,
+                               payload: ip_bytes(raw[48..end]), protocol: 17 })
+    }
+    if raw[6] != 6 || len < 20 || source == 0 { return .None }
+    let header = (raw[52] >> 4).to_u64() * 4
+    if header < 20 || header > len { return .None }
+    let .Some(mss) = tcp_mss(raw[60..(40 + header)]) else { return .None }
+    .Some(IpPacket { src: src, dst: dst, source: source, target: target,
+                     payload: ip_bytes(raw[(40 + header)..end]), protocol: 6,
+                     flags: raw[53], seq: std.bytes.load_u32_be(raw, 44),
+                     ack: std.bytes.load_u32_be(raw, 48), window: std.bytes.load_u16_be(raw, 54), mss: mss })
+}

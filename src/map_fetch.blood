@@ -1,0 +1,103 @@
+namespace fibrin
+
+// Copyright (c) Tailscale Inc & contributors
+// SPDX-License-Identifier: BSD-3-Clause
+// FetchDERPMap and ConnInfo.Expand, github.com/tailscale/tailcat 755f7077.
+
+priv const MAP_DEFAULT_URL: str = "https://tailcat.dev/derpmap.json"
+priv const MAP_MAX_BYTES: u64 = 8388608
+
+priv fn map_hostname(value: str) -> bool {
+    if value.is_empty() || value.len() > 253 { return false }
+    for c in value.chars() {
+        if c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122 { continue }
+        if c != 45 && c != 46 && c != 58 { return false }
+    }
+    true
+}
+
+priv fn map_entry(id: i64, cursor: std.json.Cursor, local: bool) -> Option<RelayRegion> fails { std.json.Bad } {
+    if cursor.kind()? is .Null { return .None }
+    if cursor.i64_or("RegionID", id)? != id { return .None }
+    let code = cursor.str_or("RegionCode", "$id")?
+    let name = cursor.str_or("RegionName", "")?
+    let .Some(nodes) = cursor.opt_field("Nodes")? else { return .None }
+    let r = RelayRegion { RegionID: id, RegionCode: code, RegionName: name }
+    while nodes.next_elem()? is .Some(item) {
+        if item.kind()? is .Null || item.bool_or("STUNOnly", false)? { continue }
+        let n = item.decode<Relay>()?
+        if n.InsecureForTests || n.HostName.starts_with("fibrin-") {
+            if !local || n.IPv4 != "127.0.0.1" { continue }
+            if n.HostName != "T" && !n.HostName.starts_with("fibrin-") { continue }
+            if n.HostName.len() > 1500 || !n.CertName.is_empty() { continue }
+        } else if !map_hostname(n.HostName) { continue }
+        if !n.CertName.is_empty() && !map_hostname(n.CertName) { continue }
+        if n.DERPPort < 0 || n.DERPPort > 65535 || n.STUNPort < -1 || n.STUNPort > 65535 { continue }
+        if n.RegionID != 0 && n.RegionID != id { continue }
+        n.RegionID = id
+        if n.Name.is_empty() { n.Name = n.HostName.clone() }
+        r.Nodes.push(n)
+        if r.Nodes.len() > 256 { return .None }
+    }
+    if r.Nodes.is_empty() { return .None }
+    .Some(r)
+}
+
+priv fn map_parse(bytes: [u8], id: i64, local: bool) -> Option<Vec<RelayRegion>> fails { std.json.Bad } {
+    let input = std.json.Cursor.new(bytes)
+    let .Some(root) = input.next_doc()? else { return .None }
+    if !input.at_end() { return .None }
+    let entries = root.field("Regions")?
+    let results: Vec<RelayRegion> = []
+    let seen: Set<i64> = Set.new()
+    while entries.next_field()? is .Some(field) {
+        let key = field.key_str()?
+        let parsed: Option<i64> = try std.num.parse_i64(key)
+        let .Some(rid) = parsed else { return .None }
+        if rid < 1 || rid > 2147483647 || !seen.insert(rid) || seen.len() > 4096 { return .None }
+        if id != -1 && rid != id { continue }
+        if map_entry(rid, field.value, local)? is .Some(r) { results.push(r) }
+    }
+    if results.is_empty() { return .None }
+    .Some(results)
+}
+
+priv fn map_decode(bytes: [u8], id: i64) -> Option<Vec<RelayRegion>> {
+    if bytes.is_empty() || bytes.len() > MAP_MAX_BYTES || id == 0 || id < -1 { return .None }
+    map_parse(bytes, id, false) catch { std.json.Bad { .. } => .None }
+}
+
+priv fn map_local(url: str) -> bool {
+    if !url.starts_with("http://127.0.0.1:") { return false }
+    let .Ok(parts) = try std.text.split_once(url[17..], "/") else { return false }
+    if parts.before.is_empty() || parts.before.len() > 5 { return false }
+    for c in parts.before.chars() { if c < 48 || c > 57 { return false } }
+    true
+}
+
+priv fn map_fetch(url: str, id: i64, server: bool) -> Option<Vec<RelayRegion>> needs { http.Client } {
+    if id == 0 || id < -1 || url == "none" { return .None }
+    let target = if url.is_empty() { MAP_DEFAULT_URL } else { url.clone() }
+    let mode = if server { "server" } else { "client" }
+    let req = http.ClientRequest.get(target)
+        .with_timeout(http.ClientTimeout { total_ms: 10000 })
+        .with_max_response_bytes(MAP_MAX_BYTES)
+    let .Ok(request) = try req.with_header("Tailcat-Mode", mode) else { return .None }
+    let .Ok(res) = try http.Client.execute(request) else {
+        if target == MAP_DEFAULT_URL { return map_decode(MAP_BOOTSTRAP, id) }
+        return .None
+    }
+    if res.status != 200 { return .None }
+    if map_local(url) { return map_parse(res.body, id, true) catch { std.json.Bad { .. } => .None } }
+    map_decode(res.body, id)
+}
+
+fn map_region(url: str, id: i64, server: bool) -> Option<RelayRegion>
+        needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+    let local = map_local(url)
+    let policy = http.ClientFetchConfig { allow_http: local, allow_private_ips: local }
+    provide { http.DnsLookup, http.ClientFetch(policy) } {
+        let .Some(values) = map_fetch(url, id, server) else { return .None }
+        return .Some(values[map_pick(values)].clone())
+    }
+}

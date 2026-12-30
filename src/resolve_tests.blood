@@ -1,0 +1,44 @@
+namespace fibrin
+
+// Copyright (c) Tailscale Inc & contributors
+// SPDX-License-Identifier: BSD-3-Clause
+// Synthetic test address and cases from TestClassifyTailcatAddrArg.
+priv const RESOLVE_EXAMPLE: str = "tcomFwWCAAAQIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAH2FpCg"
+
+test "TXT destination classification prevents address disclosure before DNS" {
+    assert read_address(RESOLVE_EXAMPLE) is .Some(_)
+    assert resolve_host(RESOLVE_EXAMPLE) is .None
+    assert resolve_host("$RESOLVE_EXAMPLE.") is .None
+    assert resolve_host("prefix.$RESOLVE_EXAMPLE.example") is .None
+    assert resolve_host("bad..example") is .None
+    assert resolve_host("bad_name.example") is .None
+    assert resolve_host("single") is .None
+    assert resolve_host("bad.example..") is .None
+    assert (resolve_host("tc-server.example.com.") ?? "") == "tc-server.example.com"
+    assert (resolve_host("a.test") ?? "") == "a.test"
+}
+
+test "nameserver configuration accepts literal IPv4 and IPv6 without search suffixes" {
+    let values = resolve_config("# nameserver 127.0.0.3\nsearch example.test\nnameserver\t127.0.0.1 # local\nnameserver ::1\nnameserver bad.invalid")
+    assert values.len() == 2
+    assert values[0] == std.sys.SocketAddr.localhost(53)
+    assert values[1] == std.sys.SocketAddr.localhost_v6(53)
+    assert resolve_override("resolver.example:53").is_empty()
+    assert resolve_override("127.0.0.1:0").is_empty()
+    assert resolve_override("127.0.0.1:9999")[0] == std.sys.SocketAddr.localhost(9999)
+}
+
+test "TXT response must match the original endpoint, transaction, question and valid address" {
+    let dns = std.sys.SocketAddr.localhost(53)
+    let packet = txt_test_response()
+    assert resolve_result(packet, dns, dns, 4660, "a.com") is .None
+    let reply = packet.slice(0, 35)
+    let value = "tailcat=$RESOLVE_EXAMPLE"
+    reply[34] = (value.len() + 1).to_u8()
+    reply.push(value.len().to_u8())
+    reply.push_bytes(value)
+    assert (resolve_result(reply, dns, dns, 4660, "a.com") ?? "") == RESOLVE_EXAMPLE
+    assert resolve_result(reply, dns, dns.with_port(123), 4660, "a.com") is .None
+    assert resolve_result(reply, dns, dns, 4661, "a.com") is .None
+    assert resolve_result(reply, dns, dns, 4660, "b.com") is .None
+}

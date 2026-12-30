@@ -3,9 +3,9 @@ namespace fibrin
 // Copyright (c) Tailscale Inc & contributors
 // SPDX-License-Identifier: BSD-3-Clause
 // See wire.go and ConnInfo.Addr in Tailcat 755f7077. The field names
-// match the JSON bridge. Only the one-byte field identifiers go on the wire.
+// match the relay map. Only the one-byte field identifiers go on the wire.
 @derive(std.Json)
-struct RelayRegion {
+pub struct RelayRegion {
     RegionID: i64 = 0
     RegionCode: str = ""
     RegionName: str = ""
@@ -13,7 +13,7 @@ struct RelayRegion {
 }
 
 @derive(std.Json)
-struct Relay {
+pub struct Relay {
     Name: str = ""
     RegionID: i64 = 0
     HostName: str = ""

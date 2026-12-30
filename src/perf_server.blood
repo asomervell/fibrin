@@ -1,0 +1,93 @@
+namespace fibrin
+
+// Copyright (c) Tailscale Inc & contributors
+// SPDX-License-Identifier: BSD-3-Clause
+// Tailcat internal/perf 755f7077. Bind data streams to the control peer.
+struct PerfPending { id: u64, deadline: u64, input: Vec<u8> = [] }
+@derive(Copy)
+struct PerfRetiring { id: u64, deadline: u64 }
+struct PerfServer { retiring: Vec<PerfRetiring> = [], pending: Vec<PerfPending> = [], current: PerfRun = PerfRun {} }
+
+priv fn perf_observe(mut s: Streams, mut pending: PerfPending) -> Option<PerfMessage> fails { Error } {
+    let id = pending.id
+    if s.protocol(id) is .Some(.Udp) {
+        let .Some(data) = s.read(id) else { return .None }
+        if data.len() < 32 || data[10] != 1 { fail .Invalid }
+        return .Some(PerfMessage { r#type: "stream", id: std.enc.hex_str(data[0..8]),
+                                    stream: std.bytes.load_u16_be(data, 8).to_u64() })
+    }
+    perf_next(mut s, id, mut pending.input)?
+}
+
+priv fn perf_accept(mut s: Streams, mut run: PerfRun, id: u64, m: PerfMessage, now: u64)
+        needs { std.sys.Random } fails { Error } {
+    if m.r#type == "hello" {
+        let .Some(p) = m.params else { fail .Invalid }
+        if !perf_valid(p) || run.ctrl != 0 { fail .Denied }
+        let .Ok(bytes) = try std.sys.Random.bytes(8) else { fail .Random }
+        perf_msg(mut s, id, PerfMessage { r#type: "ok", id: std.enc.hex_str(bytes) })?
+        run = perf_begin(id, p, true, now)
+        run.key = bytes
+        return
+    }
+    if run.ctrl == 0 || m.r#type != "stream" || m.id != std.enc.hex_str(run.key) ||
+        m.stream >= run.flows.len() || run.flows[m.stream].id != 0 || s.node(id) != s.node(run.ctrl) { fail .Denied }
+    if (run.params.proto == "udp") != (s.protocol(id) is .Some(.Udp)) { fail .Invalid }
+    run.flows[m.stream].id = id
+}
+
+priv fn perf_server_step(mut s: Streams, mut r: PerfRun, now: u64) -> bool fails { Error } {
+    if r.started == 0 {
+        if now > r.deadline || s.eof(r.ctrl) || s.failed(r.ctrl) { fail .Timeout }
+        for flow in r.flows { if flow.id == 0 { return false } }
+        perf_msg(mut s, r.ctrl, PerfMessage { r#type: "ready" })?
+        r.started = now
+        r.deadline = now + 630000
+    }
+    perf_step(mut s, mut r, now)?
+}
+
+priv fn perf_finish(mut streams: Streams, mut server: PerfServer, id: u64, now: u64) {
+    streams.finish(id)
+    server.retiring.push(PerfRetiring { id, deadline: now + 10000 })
+}
+
+fn perf_server(mut streams: Streams, ids: Vec<u64>, mut server: PerfServer, now_ms: u64)
+        needs { std.sys.Random } {
+    // Keep the TCP sender alive through FIN and retransmissions, then free the slot.
+    let kept: Vec<PerfRetiring> = []
+    for item in server.retiring {
+        if streams.closed(item.id) || item.deadline <= now_ms { streams.remove(item.id) }
+        else { kept.push(item) }
+    }
+    server.retiring = kept
+    for id in ids {
+        if streams.port(id) == perf_port() {
+            server.pending.push(PerfPending { id: id, deadline: now_ms + 15000 })
+        }
+    }
+    let i: u64 = 0
+    while i < server.pending.len() {
+        let id = server.pending[i].id
+        let message = try perf_observe(mut streams, mut server.pending[i])
+        if message is .Ok(.None) && !streams.eof(id) && !streams.failed(id) && now_ms < server.pending[i].deadline {
+            i += 1
+            continue
+        }
+        let _ = server.pending.swap_remove(i) catch { std.NotFound {} => return }
+        if message is .Ok(.Some(m)) {
+            if (try perf_accept(mut streams, mut server.current, id, m, now_ms)) is .Ok(_) { continue }
+            if m.r#type == "hello" {
+                let _ = streams.send(id, perf_line(PerfMessage { r#type: "error", error: "invalid test or server busy" }))
+            }
+        }
+        perf_finish(mut streams, mut server, id, now_ms)
+    }
+    if server.current.ctrl == 0 { return }
+    if (try perf_server_step(mut streams, mut server.current, now_ms)) is .Ok(false) { return }
+    let finished = std.mem.replace(mut server.current, PerfRun {})
+    for f in finished.flows {
+        if f.id != 0 { perf_finish(mut streams, mut server, f.id, now_ms) }
+    }
+    perf_finish(mut streams, mut server, finished.ctrl, now_ms)
+}

@@ -1,0 +1,170 @@
+// Copyright (c) Tailscale Inc & contributors
+// SPDX-License-Identifier: BSD-3-Clause
+// DERP protocol v2, tailscale.com/derp at 8610e7cc655a.
+namespace fibrin
+
+@derive(Copy, std.Show, std.Eq)
+pub enum DerpError { Io, Timeout, Tls, Protocol, Closed, Random }
+pub struct DerpPacket { pub source: Vec<u8>, pub data: Vec<u8> }
+priv struct DerpFrame { kind: u8, body: Vec<u8> }
+
+priv fn derp_frame(mut b: std.bytes.Bytes) -> Option<DerpFrame> fails { DerpError } {
+    if b.len() < 5 { return .None }
+    let n = std.bytes.load_u32_be(b.view_of(), 1).to_u64()
+    if n > 65568 { fail .Protocol }
+    if b.len() < 5 + n { return .None }
+    let f = DerpFrame { kind: b.view_of()[0], body: std.slice.to_vec(b.view_range(5, 5 + n)) }
+    b.consume(5 + n)
+    .Some(f)
+}
+
+priv fn derp_headers(mut b: std.bytes.Bytes, server: bool) -> bool fails { DerpError } {
+    let end = std.bytes.find(b.view_of(), 0, b.len(), "\r\n\r\n")
+    if end > 8192 { fail .Protocol }
+    if end == b.len() { return false }
+    let text = std.text.from_utf8_slice(b.view_range(0, end)) catch { _ => fail .Protocol }
+    let lines = std.text.split(text, "\r\n")
+    if lines.is_empty() { fail .Protocol }
+    if server {
+        if lines[0] != "GET /derp HTTP/1.1" { fail .Protocol }
+    } else if !lines[0].starts_with("HTTP/1.1 101 ") { fail .Protocol }
+    let upgrade = false
+    for line in lines {
+        if std.text.eq_ignore_ascii_case(line, "Upgrade: DERP") { upgrade = true }
+    }
+    if !upgrade { fail .Protocol }
+    b.consume(end + 4)
+    true
+}
+
+priv enum DerpPhase {
+    Closed
+    Client(tls.TlsHandshake)
+    Server(tls.ServerHandshake)
+    Ready(tls.Session)
+}
+
+struct DerpWire {
+    fd: std.os.Fd
+    phase: DerpPhase
+    rx: std.bytes.Bytes
+    tx: std.bytes.Bytes
+    clear: std.bytes.Bytes
+    ready: bool
+}
+
+priv fn derp_socket(move fd: std.os.Fd, move phase: DerpPhase) -> DerpWire {
+    DerpWire { fd, phase, rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(),
+               clear: std.bytes.Bytes.new(), ready: false }
+}
+
+fn DerpWire.close(move w: DerpWire) needs { std.sys.Net } {
+    let DerpWire { fd, phase, rx: _, tx: _, clear: _, ready: _ } = move w
+    std.sys.Net.close_quiet(move fd)
+    derp_dispose(move phase)
+}
+
+fn DerpWire.flush(mut w: DerpWire) needs { std.sys.Net } fails { DerpError } {
+    if w.tx.is_empty() { return }
+    let n = std.sys.Net.send_from(w.fd, w.tx, 0) catch { e => {
+        if e.kind is .WouldBlock { return }
+        fail .Io
+    } }
+    if n == 0 { fail .Closed }
+    w.tx.consume(n)
+}
+
+fn DerpWire.write(mut w: DerpWire, data: [u8]) needs { std.sys.Net } fails { DerpError } {
+    if w.tx.len() > 1048576 { fail .Io }
+    let phase = std.mem.replace(mut w.phase, .Closed)
+    match move phase {
+        .Ready(s) => {
+            w.tx.reserve(tls.sealed_len(data.len()))
+            let ok = s.seal(data, mut w.tx)
+            let old = std.mem.replace(mut w.phase, .Ready(s))
+            derp_dispose(move old)
+            if ok.is_err() { fail .Tls }
+        }
+        other => {
+            derp_dispose(move other)
+            fail .Closed
+        }
+    }
+    w.flush()?
+}
+
+priv fn derp_dispose(move phase: DerpPhase) {
+    match move phase {
+        .Client(c) => { let _ = c.abort() }
+        .Server(s) => { let _ = s.abort() }
+        .Ready(s) => s.abort()
+        .Closed => ()
+    }
+}
+
+fn DerpWire.frame(mut w: DerpWire, kind: u8, head: [u8], data: [u8]) needs { std.sys.Net } fails { DerpError } {
+    if head.len() + data.len() > 65568 { fail .Protocol }
+    let b = std.bytes.Bytes.with_capacity(5 + head.len() + data.len())
+    b.push_byte(kind)
+    b.push_u32_be((head.len() + data.len()).to_u32())
+    b.push_bytes(head)
+    b.push_bytes(data)
+    w.write(b.view_of())?
+}
+
+fn DerpWire.advance(mut w: DerpWire) fails { DerpError } {
+    let phase = std.mem.replace(mut w.phase, .Closed)
+    let next: DerpPhase = match move phase {
+        .Client(c) => match c.step(mut w.rx, mut w.tx) catch { _ => fail .Tls } {
+            .NeedMore { hs } => DerpPhase.Client(hs)
+            .Established { session, peer: _ } => {
+                w.ready = true
+                DerpPhase.Ready(session)
+            }
+        }
+        .Server(s) => match s.step(mut w.rx, mut w.tx) catch { _ => fail .Tls } {
+            .NeedMore { hs } => DerpPhase.Server(hs)
+            .Established { session, peer: _ } => {
+                w.ready = true
+                DerpPhase.Ready(session)
+            }
+        }
+        .Ready(s) => DerpPhase.Ready(s)
+        .Closed => fail .Closed
+    }
+    derp_dispose(std.mem.replace(mut w.phase, move next))
+}
+
+fn DerpWire.read(mut w: DerpWire) needs { std.sys.Net } fails { DerpError } {
+    w.flush()?
+    if w.clear.len() >= 65573 { return }
+    if w.rx.len() > 1048576 { fail .Protocol }
+    let n = std.sys.Net.recv_upto(w.fd, mut w.rx, 65536) catch { e => {
+        if e.kind is .WouldBlock { std.u64.MAX } else { fail .Io }
+    } }
+    if n == 0 { fail .Closed }
+    if !w.ready { w.advance()? }
+    if w.ready && !w.rx.is_empty() {
+        let phase = std.mem.replace(mut w.phase, .Closed)
+        match move phase {
+            .Ready(s) => {
+                for i in 0..64 {
+                    let opened = s.open(mut w.rx, mut w.clear, mut w.tx) catch { _ => {
+                        s.abort()
+                        fail .Tls
+                    } }
+                    if opened is .NeedMore { break }
+                    if opened is .PeerClosed {
+                        s.abort()
+                        fail .Closed
+                    }
+                    if w.clear.len() >= 65573 { break }
+                }
+                derp_dispose(std.mem.replace(mut w.phase, .Ready(s)))
+            }
+            other => { derp_dispose(move other)
+                fail .Closed }
+        }
+    }
+    w.flush()?
+}

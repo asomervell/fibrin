@@ -1,0 +1,130 @@
+namespace fibrin
+
+priv fn Peer.control(p: Peer, l: Local, mut link: Link, dest: Option<std.sys.SocketAddr>, msg: DiscoMessage)
+        needs { std.sys.Net, std.sys.Random } fails { Error } {
+    let .Some(bytes) = disco_seal(l.disco, p.disco, fresh(24)?, msg) else { return }
+    link.send(p.node, dest, bytes)?
+}
+
+priv fn Peer.probe(mut p: Peer, l: Local, mut link: Link, ep: std.sys.SocketAddr, now: u64)
+        needs { std.sys.Net, std.sys.Random } fails { Error } {
+    let .V4(ip) = ep.ip() else { return }
+    let octets = ip.octets()
+    if ep.port() == 0 || octets[0] == 0 || octets[0] >= 224 || octets[0] == 127 || octets[3] == 255 { return }
+    for probe in p.probes {
+        if probe.endpoint == ep && probe.expires > now { return }
+    }
+    if p.probes.len() >= 16 { return }
+    let tx = fresh(12)?
+    p.control(l, mut link, .Some(ep), .Ping(tx.clone(), std.slice.to_vec(l.node)))?
+    p.probes.push(Probe { endpoint: ep, tx: tx, expires: now + 3000, retry_at: now + 150 })
+}
+
+// NAT filters may discard the first packet sent before the other end has
+// opened its mapping. Retry the authenticated transaction on a bounded
+// schedule. Each attempt uses a new disco nonce and the same reply deadline.
+priv fn Peer.retry_probes(mut p: Peer, l: Local, mut link: Link, now: u64)
+        needs { std.sys.Net, std.sys.Random } fails { Error } {
+    if p.probes.is_empty() { return }
+    p.probes.retain { probe => now < probe.expires }
+    for i in 0..p.probes.len() {
+        if now < p.probes[i].retry_at { continue }
+        let dest = p.probes[i].endpoint
+        let ping = DiscoMessage.Ping(p.probes[i].tx.clone(), std.slice.to_vec(l.node))
+        p.control(l, mut link, .Some(dest), ping)?
+        p.probes[i].delay *= 2
+        p.probes[i].retry_at = now + p.probes[i].delay
+    }
+}
+
+fn Peer.discovery(mut p: Peer, l: Local, mut link: Link, ep: Option<std.sys.SocketAddr>, bytes: [u8], now: u64)
+        needs { std.sys.Net, std.sys.Random } fails { Error } {
+    if link.relay_only && ep.is_some() { return }
+    let .Some(msg) = disco_open(l.disco, p.disco, bytes) else { return }
+    match msg {
+        .CallMeMaybe(list) => {
+            if link.relay_only || ep.is_some() || now < p.next_probe { return }
+            p.next_probe = now + 500
+            for addr in list { p.probe(l, mut link, addr, now)? }
+        },
+        .Ping(tx, node) => {
+            if !node.is_empty() && node != p.node { return }
+            let .Some(addr) = ep else {
+                // Tailscale represents a relayed disco source as 127.3.3.40:region.
+                let relay = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([127, 3, 3, 40]), link.region_id)
+                p.control(l, mut link, .None, .Pong(tx, relay))?
+                return
+            }
+            p.control(l, mut link, ep, .Pong(tx, addr))?
+            if p.direct != ep { p.probe(l, mut link, addr, now)? }
+        },
+        .Pong(tx, _) => {
+            for i in 0..p.probes.len() {
+                if ep == .Some(p.probes[i].endpoint) && tx == p.probes[i].tx && now < p.probes[i].expires {
+                    p.direct = ep
+                    p.last_direct = now
+                    p.probes.clear()
+                    return
+                }
+            }
+        },
+    }
+}
+
+fn Peer.maintain(mut p: Peer, l: Local, mut link: Link, now: u64)
+        needs { std.sys.Net, std.sys.Random, std.sys.Clock } fails { Error } {
+    p.expire(now)
+    if l.client && p.discovered && p.sessions.is_empty() && !p.pending.is_empty() && now >= p.initiated + 1500 {
+        for i in 0..p.pending.len() { p.pending[i].wipe() }
+        p.pending.clear()
+        p.initiated = 0
+        p.discovered = false
+        p.last_advert = 0
+    }
+    if !p.discovered {
+        if l.client && now >= p.last_advert {
+            let hello = meow_ping(l.node, std.crypto.x25519_public(l.disco))
+            hello.push_bytes(l.instance)
+            link.send(p.node, .None, hello)?
+            p.last_advert = now + 900
+        }
+        return
+    }
+    if !link.relay_only { p.retry_probes(l, mut link, now)? }
+    if !link.relay_only && now >= p.last_advert {
+        p.last_advert = now + 4000
+        if !l.endpoints.is_empty() { p.control(l, mut link, .None, .CallMeMaybe(l.endpoints.clone()))? }
+        if p.direct is .Some(ep) {
+            if now >= p.last_direct + 12000 { p.direct = .None }
+            else { p.probe(l, mut link, ep, now)? }
+        }
+    }
+    if l.client && (p.sessions.is_empty() || now >= p.established + 120000) && (p.initiated == 0 || now >= p.initiated + 1500) {
+        let intro = p.start(l, now)?
+        link.send(p.node, .None, intro)?
+    }
+}
+
+fn Peer.transmit(mut p: Peer, mut link: Link, data: [u8], now: u64)
+        needs { std.sys.Net } fails { Error } {
+    if p.sessions.is_empty() || now >= p.established + 180000 { return }
+    let .Some(bytes) = wg_seal(mut p.sessions[0], data) else { fail .Limit }
+    link.send(p.node, p.direct, bytes)?
+}
+
+fn Peer.process(mut p: Peer, l: Local, mut link: Link, bytes: [u8], ep: Option<std.sys.SocketAddr>, now: u64)
+        -> Option<IpPacket> needs { std.sys.Net, std.sys.Random } fails { Error } {
+    if !p.discovered { return .None }
+    if disco_source(bytes) is .Some(_) {
+        p.discovery(l, mut link, ep, bytes, now)?
+        return .None
+    }
+    if bytes.len() < 4 { return .None }
+    if bytes[0] == 4 {
+        let packet = p.decode(l, bytes, now)
+        if ep.is_some() && ep == p.direct && packet.is_some() { p.last_direct = now }
+        return packet
+    }
+    if p.handshake(l, bytes, now)? is .Some(reply) { link.send(p.node, ep, reply)? }
+    .None
+}

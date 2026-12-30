@@ -1,0 +1,220 @@
+namespace fibrin
+
+@derive(Copy, std.Eq)
+pub enum Protocol { Tcp, Udp }
+
+pub struct Outbound {
+    pub node: Vec<u8>
+    pub data: Vec<u8>
+}
+
+struct StreamSlot {
+    id: u64
+    node: Vec<u8>
+    proto: Protocol
+    incoming: bool
+    flow: TcpFlow
+    datagrams: Vec<Vec<u8>> = []
+}
+
+/// A manager for one local identity. Handles are never reused. An application
+/// owns each accepted handle until remove or revoke, including after EOF.
+pub struct Streams {
+    priv local: Vec<u8>
+    priv slots: Vec<StreamSlot>
+    priv outbox: Vec<Outbound>
+    priv next_id: u64
+}
+
+pub fn Streams.new(local_node: [u8]) -> Streams {
+    .{ local: peer_ip(local_node), slots: [], outbox: [], next_id: 1 }
+}
+
+priv fn stream_get(s: Streams, id: u64) -> Option<u64> {
+    for i in 0..s.slots.len() {
+        if s.slots[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn stream_tuple(s: Streams, node: [u8], proto: Protocol, local: u16, remote: u16) -> Option<u64> {
+    for i in 0..s.slots.len() {
+        if s.slots[i].proto == proto && s.slots[i].flow.source == local &&
+           s.slots[i].flow.target == remote && std.slice.eq(s.slots[i].node, node) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn stream_add(mut s: Streams, node: [u8], proto: Protocol, local: u16,
+                   remote: u16, isn: u32, incoming: bool) -> u64 {
+    let id = s.next_id
+    s.next_id += 1
+    let flow = tcp_flow(s.local, peer_ip(node), local, remote, isn, !incoming)
+    s.slots.push(StreamSlot { id: id, node: std.slice.to_vec(node), proto: proto,
+                              incoming: incoming, flow: flow })
+    id
+}
+
+priv fn stream_queue(mut s: Streams, i: u64, move frames: Vec<Vec<u8>>) {
+    for raw in frames {
+        if s.outbox.len() >= 1024 { break }
+        s.outbox.push(Outbound { node: s.slots[i].node.clone(), data: raw.clone() })
+    }
+}
+
+/// Open a flow to an authenticated node. The caller can queue TCP data before
+/// the SYN is acknowledged. Drain outgoing after dial and after every turn.
+pub fn Streams.dial(mut s: Streams, node: [u8], proto: Protocol, port: u16, now_ms: u64) -> Option<u64>
+        needs { std.sys.Random } {
+    if node.len() != 32 || s.local.is_empty() || port == 0 || s.slots.len() >= 256 ||
+       s.next_id == std.u64.MAX || s.outbox.len() >= 1024 { return .None }
+    let .Ok(bytes) = try std.sys.Random.bytes(6) else { return .None }
+    let start = std.bytes.load_u16_be(bytes, 0).to_u64()
+    for n in 0..257 {
+        let local = (49152 + ((start + n) % 16384)).to_u16()
+        if stream_tuple(s, node, proto, local, port) is .Some(_) { continue }
+        let i = s.slots.len()
+        let id = stream_add(mut s, node, proto, local, port, std.bytes.load_u32_be(bytes, 2), false)
+        if proto == .Tcp {
+            let frames = tcp_tick(mut s.slots[i].flow, now_ms)
+            stream_queue(mut s, i, frames)
+        }
+        return .Some(id)
+    }
+    .None
+}
+
+priv fn stream_refuse(mut s: Streams, node: [u8], p: IpPacket) {
+    if p.protocol != 6 || s.outbox.len() >= 1024 { return }
+    let reset = tcp_reset(p)
+    if !reset.is_empty() { s.outbox.push(Outbound { node: std.slice.to_vec(node), data: reset }) }
+}
+
+priv fn stream_deliver(mut s: Streams, i: u64, p: IpPacket, now: u64) {
+    if s.slots[i].proto == .Udp {
+        if !s.slots[i].flow.closed && s.slots[i].datagrams.len() < 64 {
+            s.slots[i].datagrams.push(p.payload.clone())
+        }
+        return
+    }
+    let frames = tcp_receive(mut s.slots[i].flow, p, now)
+    stream_queue(mut s, i, frames)
+}
+
+/// Process a packet only after authenticating its source. The allow flag
+/// controls creation of incoming flows. Revoke removes existing flows.
+pub fn Streams.receive(mut s: Streams, node: [u8], p: IpPacket, allow: bool, now_ms: u64) -> Option<u64>
+        needs { std.sys.Random } {
+    if node.len() != 32 || s.local.is_empty() || p.dst != s.local || p.src != peer_ip(node) ||
+       p.source == 0 || p.target == 0 { return .None }
+    if p.protocol != 6 && p.protocol != 17 { return .None }
+    if p.protocol == 17 && p.payload.len() > 1232 { return .None }
+    let proto: Protocol = if p.protocol == 6 { .Tcp } else { .Udp }
+    if stream_tuple(s, node, proto, p.target, p.source) is .Some(i) {
+        stream_deliver(mut s, i, p, now_ms)
+        return .None
+    }
+    if !allow || s.slots.len() >= 256 || s.next_id == std.u64.MAX ||
+       (proto == .Tcp && ((p.flags & 23) != 2 || !p.payload.is_empty() || p.mss == 0)) {
+        stream_refuse(mut s, node, p)
+        return .None
+    }
+    let .Ok(bytes) = try std.sys.Random.bytes(4) else { return .None }
+    let i = s.slots.len()
+    let id = stream_add(mut s, node, proto, p.target, p.source, std.bytes.load_u32_be(bytes, 0), true)
+    stream_deliver(mut s, i, p, now_ms)
+    .Some(id)
+}
+
+pub fn Streams.turn(mut s: Streams, now_ms: u64) {
+    for i in 0..s.slots.len() {
+        if s.outbox.len() >= 1024 { break }
+        if s.slots[i].proto != .Tcp { continue }
+        let frames = tcp_tick(mut s.slots[i].flow, now_ms)
+        stream_queue(mut s, i, frames)
+    }
+}
+
+pub fn Streams.outgoing(mut s: Streams) -> Vec<Outbound> { std.mem.take(mut s.outbox) }
+
+pub fn Streams.send(mut s: Streams, id: u64, data: [u8]) -> bool {
+    let .Some(i) = stream_get(s, id) else { return false }
+    if s.slots[i].proto == .Tcp { return tcp_push(mut s.slots[i].flow, data) }
+    if s.slots[i].flow.closed || s.outbox.len() >= 1024 { return false }
+    let packet = udp_packet(s.local, s.slots[i].flow.dst, s.slots[i].flow.source, s.slots[i].flow.target, data)
+    if packet.is_empty() { return false }
+    s.outbox.push(Outbound { node: s.slots[i].node.clone(), data: packet })
+    true
+}
+
+/// None means no bytes are available. An empty datagram is Some([]).
+pub fn Streams.read(mut s: Streams, id: u64) -> Option<Vec<u8>> {
+    let .Some(i) = stream_get(s, id) else { return .None }
+    if s.slots[i].proto == .Udp { return (try s.slots[i].datagrams.remove(0)).ok() }
+    if s.slots[i].flow.rx.is_empty() { return .None }
+    .Some(tcp_take(mut s.slots[i].flow))
+}
+
+pub fn Streams.eof(s: Streams, id: u64) -> bool {
+    let .Some(i) = stream_get(s, id) else { return true }
+    s.slots[i].flow.eof
+}
+
+pub fn Streams.failed(s: Streams, id: u64) -> bool {
+    let .Some(i) = stream_get(s, id) else { return true }
+    s.slots[i].flow.failed
+}
+
+pub fn Streams.ready(s: Streams, id: u64) -> bool {
+    let .Some(i) = stream_get(s, id) else { return false }
+    !s.slots[i].flow.failed && (s.slots[i].proto == .Udp || s.slots[i].flow.established)
+}
+
+pub fn Streams.writable(s: Streams, id: u64) -> bool {
+    let .Some(i) = stream_get(s, id) else { return false }
+    if s.slots[i].flow.failed || s.slots[i].flow.ending || s.slots[i].flow.closed { return false }
+    if s.slots[i].proto == .Udp { return s.outbox.len() < 1024 }
+    s.slots[i].flow.tx.len() - s.slots[i].flow.cursor < 1048576
+}
+
+pub fn Streams.closed(s: Streams, id: u64) -> bool {
+    let .Some(i) = stream_get(s, id) else { return true }
+    s.slots[i].flow.failed || s.slots[i].flow.closed
+}
+
+pub fn Streams.finish(mut s: Streams, id: u64) {
+    let .Some(i) = stream_get(s, id) else { return }
+    if s.slots[i].proto == .Tcp {
+        tcp_finish(mut s.slots[i].flow)
+    } else {
+        s.slots[i].flow.eof = true
+        s.slots[i].flow.closed = true
+    }
+}
+
+pub fn Streams.remove(mut s: Streams, id: u64) {
+    if stream_get(s, id) is .Some(i) {
+        let _ = s.slots.swap_remove(i) catch { std.NotFound {} => return }
+    }
+}
+
+pub fn Streams.revoke(mut s: Streams, node: [u8]) {
+    s.slots.retain { x => !std.slice.eq(x.node, node) }
+    s.outbox.retain { x => !std.slice.eq(x.node, node) }
+}
+
+pub fn Streams.node(s: Streams, id: u64) -> Vec<u8> {
+    let .Some(i) = stream_get(s, id) else { return [] }
+    s.slots[i].node.clone()
+}
+
+pub fn Streams.port(s: Streams, id: u64) -> u16 {
+    let .Some(i) = stream_get(s, id) else { return 0 }
+    if s.slots[i].incoming { return s.slots[i].flow.source }
+    s.slots[i].flow.target
+}
+
+pub fn Streams.protocol(s: Streams, id: u64) -> Option<Protocol> {
+    let .Some(i) = stream_get(s, id) else { return .None }
+    .Some(s.slots[i].proto)
+}

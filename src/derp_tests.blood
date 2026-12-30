@@ -1,0 +1,78 @@
+namespace fibrin
+
+test "DERP framing waits for each partial payload and preserves following records" {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(5)
+    b.push_u32_be(3)
+    b.push_byte(41)
+    assert derp_frame(mut b)? is .None
+    b.push_bytes([42, 43, 6, 0, 0, 0, 0])
+    let .Some(f) = derp_frame(mut b)? else { assert false
+        return }
+    assert f.kind == 5
+    assert f.body.len() == 3
+    assert f.body[2] == 43
+    assert derp_frame(mut b)? is .Some(_)
+    assert b.is_empty()
+    b.push_bytes([5, 255, 255, 255, 255])
+    assert (try derp_frame(mut b)) is .Err(.Protocol)
+}
+
+test "authenticated private relay preserves source and sends opaque bytes" {
+    provide { std.sys.Host } {
+        let s = derp_start(0)?
+        defer s.close()
+        let a = derp_random()?
+        let b = derp_random()?
+        let sender = s.register(a)?
+        defer sender.close()
+        let receiver = s.register(b)?
+        defer receiver.close()
+        sender.send(std.crypto.x25519_public(b), "transport")?
+        let delivered = false
+        let deadline = clock_ms() + 1000
+        while clock_ms() < deadline {
+            s.turn()?
+            if receiver.poll()? is .Some(packet) {
+                assert std.slice.eq(packet.source, std.crypto.x25519_public(a))
+                assert std.slice.eq(packet.data, "transport")
+                delivered = true
+                break
+            }
+        }
+        assert delivered
+    }
+}
+
+test "relay packet length, protocol version and authenticated login are enforced" {
+    provide { std.sys.Host } {
+        let a = derp_random()?
+        let b = derp_random()?
+        let client = std.crypto.x25519_public(a)
+        let server = std.crypto.x25519_public(b)
+        let hello = derp_box(a, server, "{\"version\":2}")?
+        derp_verify(b, client, hello)?
+        hello[24] ^= 1
+        assert (try derp_verify(b, client, hello)) is .Err(.Protocol)
+        let old = derp_box(a, server, "{\"version\":1}")?
+        assert (try derp_verify(b, client, old)) is .Err(.Protocol)
+        assert (try derp_verify(b, client, [])) is .Err(.Protocol)
+    }
+}
+
+test "relay TLS leaf and stock pin agree on the embedded map" {
+    provide { std.sys.Host } {
+        let s = derp_start(0)?
+        defer s.close()
+        let body = derp_map_body(s)
+        let item = std.json.Cursor.new(body).field("Regions")?.field("1")?.field("Nodes")?
+        let .Some(node) = item.next_elem()? else { assert false
+            return }
+        assert node.str_or("HostName", "")? == "relay.fibrin.test"
+        assert node.str_or("CertName", "")? == derp_pin(s.host)
+        assert node.str_or("IPv6", "")? == s.host
+        assert !node.bool_or("InsecureForTests", false)?
+        assert node.i64_or("STUNPort", -1)? == s.stun_port.to_i64()
+        assert node.i64_or("DERPPort", -1)? == s.port.to_i64()
+    }
+}

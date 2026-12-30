@@ -1,0 +1,5 @@
+Package {
+    name: "roundtrip"
+    entry: "roundtrip.main"
+    deps: [Dep { name: "fibrin", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }]
+}

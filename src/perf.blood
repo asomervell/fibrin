@@ -1,0 +1,239 @@
+namespace fibrin
+
+// Copyright (c) Tailscale Inc & contributors
+// SPDX-License-Identifier: BSD-3-Clause
+// Tailcat internal/perf at 755f7077. Wire durations use nanoseconds.
+fn perf_port() -> u16 { 5201 }
+
+@derive(std.Json)
+struct PerfParams {
+    proto: str = ""
+    dir: str = ""
+    duration: u64 = 0
+    bytes: u64 = 0
+    streams: u64 = 0
+    length: u64 = 0
+    bitrate: u64 = 0
+    interval: u64 = 0
+}
+
+@derive(Copy, std.Json)
+struct PerfStats {
+    bytes: u64 = 0
+    duration: u64 = 0
+    datagrams: u64 = 0
+    reordered: u64 = 0
+    jitter: u64 = 0
+}
+
+@derive(std.Json)
+struct PerfMessage {
+    r#type: str
+    @std.Json(omit_empty) id: str = ""
+    stream: u64 = 0
+    t: u64 = 0
+    @std.Json(omit_empty) error: str = ""
+    @std.Json(omit_empty) params: Option<PerfParams> = .None
+    @std.Json(omit_empty) stats: Option<PerfStats> = .None
+}
+
+fn perf_line(m: PerfMessage) -> str { "${std.json.encode(m)}\n" }
+
+priv fn perf_valid(p: PerfParams) -> bool {
+    if p.dir != "up" && p.dir != "down" && p.dir != "both" { return false }
+    if p.bytes == 0 && (p.duration == 0 || p.duration > 600000000000) { return false }
+    if p.interval != 0 && p.interval < 100000000 { return false }
+    if p.streams == 0 || p.streams > 128 || p.bitrate > 1000000000000 { return false }
+    if p.proto == "tcp" { return p.length > 0 && p.length <= 1048576 }
+    p.proto == "udp" && p.length >= 32 && p.length <= 1232
+}
+
+@derive(Copy)
+struct PerfFlow {
+    id: u64 = 0
+    tx: u64 = 0
+    seq: u64 = 0
+    highest: u64 = 0
+    ended: bool = false
+    transit: f64 = 0.0
+    jitter: f64 = 0.0
+    sampled: bool = false
+}
+
+struct PerfRun {
+    ctrl: u64 = 0
+    key: Vec<u8> = []
+    input: Vec<u8> = []
+    params: PerfParams = PerfParams {}
+    flows: Vec<PerfFlow> = []
+    started: u64 = 0
+    deadline: u64 = 0
+    send: bool = false
+    receive: bool = false
+    done: bool = false
+    reported: bool = false
+    sent: PerfStats = PerfStats {}
+    got: PerfStats = PerfStats {}
+    first_rx: u64 = 0
+    grace: u64 = 0
+    their_tx: Option<PerfStats> = .None
+    their_rx: Option<PerfStats> = .None
+    rtt: PerfRtt = PerfRtt {}
+    buffer: Vec<u8> = []
+}
+
+@derive(Copy, std.Json)
+struct PerfRtt { min: u64 = 0, max: u64 = 0, avg: u64 = 0, count: u64 = 0 }
+
+priv fn perf_begin(id: u64, p: PerfParams, server: bool, now: u64) -> PerfRun {
+    let send = if server { p.dir != "up" } else { p.dir != "down" }
+    let recv = if server { p.dir != "down" } else { p.dir != "up" }
+    let flows: Vec<PerfFlow> = []
+    for i in 0..p.streams { flows.push(PerfFlow {}) }
+    PerfRun { ctrl: id, params: p.clone(), flows: flows, send: send, receive: recv,
+              buffer: Vec.filled<u8>(p.length, 0), deadline: now + 15000 }
+}
+
+priv fn perf_next(mut s: Streams, id: u64, mut buf: Vec<u8>) -> Option<PerfMessage> fails { Error } {
+    if s.read(id) is .Some(data) { buf.push_bytes(data) }
+    if buf.len() > 65536 { fail .Limit }
+    let stop = std.bytes.find(buf, 0, buf.len(), "\n")
+    if stop == buf.len() { return .None }
+    let .Ok(m) = try std.json.decode_bytes<PerfMessage>(buf[0..stop]) else { fail .Invalid }
+    buf = buf.slice(stop + 1, buf.len())
+    .Some(m)
+}
+
+priv fn perf_msg(mut s: Streams, id: u64, m: PerfMessage) fails { Error } {
+    if !s.send(id, perf_line(m)) { fail .Closed }
+}
+
+priv fn perf_control(mut s: Streams, mut r: PerfRun, now: u64) fails { Error } {
+    for i in 0..16 {
+        let .Some(m) = perf_next(mut s, r.ctrl, mut r.input)? else { break }
+        match m.r#type {
+            "ping" => perf_msg(mut s, r.ctrl, PerfMessage { r#type: "pong", t: m.t })?,
+            "pong" => {
+                let at = now * 1000000
+                if m.t > at || at - m.t > 60000000000 { continue }
+                let d = at - m.t
+                if r.rtt.count == 0 || d < r.rtt.min { r.rtt.min = d }
+                if d > r.rtt.max { r.rtt.max = d }
+                r.rtt.avg = (r.rtt.avg * r.rtt.count + d) / (r.rtt.count + 1)
+                r.rtt.count += 1
+            },
+            "done" => {
+                if r.their_tx.is_some() || m.stats.is_none() { fail .Invalid }
+                r.their_tx = m.stats
+                r.grace = now + (if r.params.proto == "udp" { 2000 } else { 5000 })
+            },
+            "result" => r.their_rx = m.stats,
+            "error" => fail .Denied,
+            _ => fail .Invalid,
+        }
+    }
+}
+
+priv fn perf_udp(key: [u8], index: u64, flags: u8, seq: u64, now: u64) -> Vec<u8> {
+    let out = std.slice.to_vec(key)
+    out.push_u16_be(index.to_u16())
+    out.push_byte(flags)
+    out.push_bytes([0u8; 5])
+    out.push_u64_be(seq)
+    out.push_u64_be(now * 1000000)
+    out
+}
+
+priv fn perf_write(mut s: Streams, mut r: PerfRun, now: u64) fails { Error } {
+    let elapsed = now - r.started
+    let udp = r.params.proto == "udp"
+    let done = true
+    for i in 0..r.flows.len() {
+        let id = r.flows[i].id
+        if s.failed(id) { fail .Closed }
+        for j in 0..16 {
+            if r.params.bytes > 0 {
+                if r.flows[i].tx >= r.params.bytes { break }
+            } else if elapsed * 1000000 >= r.params.duration { break }
+            done = false
+            if !s.writable(id) { break }
+            if r.params.bitrate > 0 && r.flows[i].tx * 8000 > elapsed * r.params.bitrate { break }
+            let len = r.params.length
+            if udp {
+                let header = perf_udp(r.key, i, 0, r.flows[i].seq, now)
+                for k in 0..32 { r.buffer[k] = header[k] }
+                r.flows[i].seq += 1
+                r.sent.datagrams += 1
+            } else if r.params.bytes > 0 {
+                len = std.num.min(len, r.params.bytes - r.flows[i].tx)
+            }
+            if !s.send(id, r.buffer[0..len]) { fail .Limit }
+            r.flows[i].tx += len
+            r.sent.bytes += len
+        }
+    }
+    if !done { return }
+    for i in 0..r.flows.len() {
+        if udp {
+            for j in 0..3 { let _ = s.send(r.flows[i].id, perf_udp(r.key, i, 2, 0, now)) }
+        } else { s.finish(r.flows[i].id) }
+    }
+    r.sent.duration = std.num.max(1u64, elapsed) * 1000000
+    perf_msg(mut s, r.ctrl, PerfMessage { r#type: "done", stats: .Some(r.sent) })?
+    r.done = true
+}
+
+// RFC 3550 6.4.1. Differences between consecutive transit times
+// cancel the hosts' independent clock offsets.
+priv fn perf_jitter(mut f: PerfFlow, sent: u64, now: u64) {
+    let transit = now.to_f64() * 1000000.0 - sent.to_f64()
+    if f.sampled {
+        let diff = transit - f.transit
+        let magnitude = if diff < 0.0 { -diff } else { diff }
+        f.jitter += (magnitude - f.jitter) / 16.0
+    }
+    f.transit = transit
+    f.sampled = true
+}
+
+priv fn perf_read(mut s: Streams, mut r: PerfRun, now: u64) fails { Error } {
+    let complete = true
+    for i in 0..r.flows.len() {
+        let id = r.flows[i].id
+        if s.failed(id) { fail .Closed }
+        while s.read(id) is .Some(data) {
+            if r.params.proto == "udp" {
+                if data.len() < 32 || !std.slice.eq(data[0..8], r.key) || std.bytes.load_u16_be(data, 8).to_u64() != i { continue }
+                if data[10] == 2 { r.flows[i].ended = true }
+                if data[10] != 0 { continue }
+                let seq = std.bytes.load_u64_be(data, 16)
+                if r.flows[i].sampled && seq <= r.flows[i].highest { r.got.reordered += 1 }
+                perf_jitter(mut r.flows[i], std.bytes.load_u64_be(data, 24), now)
+                r.flows[i].highest = std.num.max(seq, r.flows[i].highest)
+                r.got.datagrams += 1
+            }
+            if r.first_rx == 0 { r.first_rx = now }
+            r.got.bytes += data.len()
+            r.got.duration = std.num.max(1u64, now - r.first_rx) * 1000000
+        }
+        if !s.eof(id) && !r.flows[i].ended { complete = false }
+    }
+    if !complete && (r.grace == 0 || now < r.grace) { return }
+    let sum: f64 = 0.0
+    for f in r.flows { sum += f.jitter }
+    // Do not convert a malicious peer's out-of-range timestamp to a duration.
+    let avg = sum / r.flows.len().to_f64()
+    if avg > 0.0 && avg < 9223372036854775807.0 { r.got.jitter = avg.to_u64() }
+    perf_msg(mut s, r.ctrl, PerfMessage { r#type: "result", stats: .Some(r.got) })?
+    r.reported = true
+}
+
+priv fn perf_step(mut s: Streams, mut r: PerfRun, now: u64) -> bool fails { Error } {
+    if now > r.deadline { fail .Timeout }
+    perf_control(mut s, mut r, now)?
+    if r.receive && !r.reported { perf_read(mut s, mut r, now)? }
+    if r.send && !r.done { perf_write(mut s, mut r, now)? }
+    let finished = (!r.send || (r.done && r.their_rx.is_some())) && (!r.receive || (r.reported && r.their_tx.is_some()))
+    if !finished && (s.failed(r.ctrl) || s.eof(r.ctrl)) { fail .Closed }
+    finished
+}

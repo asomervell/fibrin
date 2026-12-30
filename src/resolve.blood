@@ -1,0 +1,98 @@
+namespace fibrin
+
+// Copyright (c) Tailscale Inc & contributors
+// SPDX-License-Identifier: BSD-3-Clause
+// Tailcat destination classification and TXT lookup, Tailcat 755f7077.
+// The name is validated before opening any socket, including for overrides.
+priv fn resolve_host(name: str) -> Option<str> {
+    if name.len() > 254 || !name.contains(".") { return .None }
+    let host = if name.ends_with(".") { name[0..(name.len() - 1)].clone() } else { name.clone() }
+    if !dns_error(host).is_empty() { return .None }
+    for label in std.text.split(host, ".") {
+        if read_address(label) is .Some(_) { return .None }
+    }
+    .Some(host)
+}
+
+priv fn resolve_config(text: str) -> Vec<std.sys.SocketAddr> {
+    let servers: Vec<std.sys.SocketAddr> = []
+    if text.len() > 65536 { return servers }
+    for line in std.text.lines(text) {
+        let parts = std.text.split_whitespace(line)
+        if parts.len() < 2 || parts[0] != "nameserver" { continue }
+        let .Ok(addr) = try std.sys.SocketAddr.parse_ip(parts[1], 53) else { continue }
+        if !servers.contains(addr) { servers.push(addr) }
+        if servers.len() == 3 { break }
+    }
+    servers
+}
+
+priv fn resolve_override(text: str) -> Vec<std.sys.SocketAddr> {
+    let .Ok(addr) = try std.sys.SocketAddr.parse(text) else { return [] }
+    if addr.port() == 0 { return [] }
+    [addr]
+}
+
+priv fn resolve_servers() -> Vec<std.sys.SocketAddr> needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("FIBRIN_NAMESERVER") is .Some(text) { return resolve_override(text) }
+    let config: Option<str> = try std.sys.Fs.read_text("/etc/resolv.conf")
+    let .Some(text) = config else { return [] }
+    resolve_config(text)
+}
+
+priv fn resolve_result(packet: [u8], expected: std.sys.SocketAddr, actual: std.sys.SocketAddr,
+                       id: u16, host: str) -> Option<str> {
+    if expected != actual { return .None }
+    let .Some(address) = txt_answer(packet, id, host) else { return .None }
+    if read_address(address) is .None { return .None }
+    .Some(address)
+}
+
+priv fn resolve_close(mut poll: std.sys.Poller) needs { std.sys.Poll } {
+    std.sys.Poll.close(mut poll) ?? ()
+}
+
+priv fn resolve_query(host: str, dns: std.sys.SocketAddr, id: u16, deadline: u64) -> Option<str>
+        needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { std.sys.IoError } {
+    let local = if dns.is_v4() { std.sys.SocketAddr.unspecified(0) } else { std.sys.SocketAddr.unspecified_v6(0) }
+    let fd = std.sys.bind_udp(local)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    let poll = std.sys.Poll.open()?
+    defer resolve_close(mut poll)
+    std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let request = txt_query(id, host)
+    if request.is_empty() || std.sys.Net.send_to(fd, dns, request)? != request.len() { return .None }
+    let events: Vec<std.sys.PollEvent> = []
+    let b = std.bytes.Bytes.new()
+    for attempt in 0..32 {
+        let now = std.sys.Clock.now()
+        if now >= deadline { break }
+        events.clear()
+        if std.sys.Poll.wait(mut poll, mut events, .Some(deadline - now))? == 0 { break }
+        b.clear()
+        let info = std.sys.Net.recv_from(fd, mut b, 65535)?
+        if info.addr != dns || info.len < 12 || txt_word(b, 0) != id.to_u64() { continue }
+        return resolve_result(b, dns, info.addr, id, host)
+    }
+    .None
+}
+
+// DNS TXT is an out-of-band publication mechanism. No search suffixes,
+// implicit public resolver or recursive lookup of returned strings.
+fn resolve_name(name: str) -> Option<str>
+        needs { std.sys.Fs, std.sys.Net, std.sys.Env, std.sys.Random, std.sys.Clock, std.sys.Poll } {
+    let .Some(host) = resolve_host(name) else { return .None }
+    let servers = resolve_servers()
+    if servers.is_empty() { return .None }
+    let deadline = std.sys.Clock.now() + 5000000000
+    for i in 0..servers.len() {
+        let now = std.sys.Clock.now()
+        if now >= deadline { break }
+        let end = now + (deadline - now) / (servers.len() - i)
+        let .Ok(bytes) = try std.sys.Random.bytes(2) else { return .None }
+        let id = std.bytes.load_u16_be(bytes, 0)
+        if (try resolve_query(host, servers[i], id, end)) is .Ok(.Some(value)) { return .Some(value) }
+    }
+    .None
+}

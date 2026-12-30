@@ -1,0 +1,58 @@
+namespace fibrin
+
+// The invitation pins one ephemeral TLS leaf. Its short-lived CA and signing
+// key never leave the relay. Stock clients use the SHA-256 CertName pin.
+fn derp_cert() -> (tls.ServerConfig, str) needs { std.sys.Random, std.sys.Clock } fails { DerpError } {
+    let random = std.sys.Random.bytes(96) catch { std.os.Errno { .. } => fail .Random }
+    defer random.zeroize()
+    let ca: [u8; 32] = [0; 32]
+    let leaf: [u8; 32] = [0; 32]
+    defer std.mem.volatile_zero(mut ca)
+    defer std.mem.volatile_zero(mut leaf)
+    let sn: [u8; 16] = [0; 16]
+    let ln: [u8; 16] = [0; 16]
+    for i in 0..32 {
+        ca[i] = random[i]
+        leaf[i] = random[i + 32]
+    }
+    for i in 0..16 {
+        sn[i] = random[i + 64]
+        ln[i] = random[i + 80]
+    }
+    let now = std.sys.Clock.wall()
+    let valid = tls.CertValidity {
+        not_before: std.time.Timestamp { ns: now.ns - 60000000000 },
+        not_after: std.time.Timestamp { ns: now.ns + 604800000000000 }
+    }
+    let .Ok(root) = try tls.cert_ca_p256(tls.CertAuthority {
+        common_name: "Fibrin relay", key: ca, serial: sn, validity: valid
+    }) else { fail .Tls }
+    let .Ok(cert) = try tls.cert_leaf_p256("relay.fibrin.test", valid, root, ca, leaf, ln) else { fail .Tls }
+    let .Ok(key) = try tls.ServerKey.p256(leaf) else { fail .Tls }
+    let name = "fibrin-${std.enc.base64_str(cert, .UrlNoPad)}"
+    let identity = tls.ServerIdentity { chain: [cert], key: key }
+    (tls.ServerConfig { identities: [identity], fallback: .Some(0) }, name)
+}
+
+fn derp_pin(host: str) -> str {
+    if !host.starts_with("fibrin-") || host.len() > 1500 { return "" }
+    let .Ok(leaf) = try std.enc.base64_decode_vec(host[7..], .UrlNoPad) else { return "" }
+    "sha256-raw:${std.enc.hex_str(std.crypto.sha256(leaf))}"
+}
+
+fn derp_tls_config(host: str, insecure_test: bool) -> tls.ClientConfig needs { std.sys.TlsRoots } fails { DerpError } {
+    let roots = tls.TrustStore.new()
+    let name = host.clone()
+    if insecure_test { fail .Tls }
+    if host.starts_with("fibrin-") {
+        if host.len() > 1500 { fail .Tls }
+        let .Ok(leaf) = try std.enc.base64_decode_vec(host[7..], .UrlNoPad) else { fail .Tls }
+        if (try roots.insert_der(leaf)) is .Err(_) { fail .Tls }
+        name = "relay.fibrin.test"
+    } else {
+        let .Ok(system) = try tls.TrustStore.system() else { fail .Tls }
+        roots = system
+    }
+    let .Ok(server) = try tls.ServerName.parse(name) else { fail .Tls }
+    tls.ClientConfig { server_name: server, roots: roots }
+}

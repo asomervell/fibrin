@@ -1,0 +1,193 @@
+namespace fibrin
+
+@derive(Copy, std.Eq, std.Show)
+enum ProxyError { Denied, Invalid, Resolve, Io, Closed, Full }
+
+// Each tunnel flow owns one socket. TCP writes are a byte stream. UDP writes
+// carry a local length prefix in the queue so partial flushes cannot coalesce
+// datagrams. Neither the length prefix nor empty TCP writes go on the wire.
+struct Proxy {
+    fd: std.os.Fd
+    datagram: Option<std.sys.SocketAddr>
+    connecting: bool
+    finishing: bool = false
+    finished: bool = false
+    tx: std.bytes.Bytes
+}
+
+priv fn proxy_nonblocking(move fd: std.os.Fd) -> std.os.Fd needs { std.sys.Net } fails { ProxyError } {
+    if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(_) {
+        std.sys.Net.close_quiet(move fd)
+        fail .Io
+    }
+    move fd
+}
+
+priv fn proxy_stream(move fd: std.os.Fd, connecting: bool) -> Proxy {
+    Proxy { fd, datagram: .None, connecting, tx: std.bytes.Bytes.new() }
+}
+
+priv fn proxy_destination(address: str) -> std.sys.SocketAddr needs { std.sys.Dns } fails { ProxyError } {
+    if (try std.sys.SocketAddr.parse(address)) is .Ok(addr) { return addr }
+    let .Ok(parts) = try std.text.rsplit_once(address, ":") else { fail .Invalid }
+    let .Some(number) = serve_port(parts.after) else { fail .Invalid }
+    let port = number.to_u16()
+    if parts.before == "localhost" { return std.sys.SocketAddr.localhost(port) }
+    if !dns_error(parts.before).is_empty() { fail .Invalid }
+    let hosts = std.sys.Dns.resolve(parts.before) catch { _ => fail .Resolve }
+    for ip in hosts {
+        if (try std.sys.SocketAddr.parse_ip(ip, port)) is .Ok(addr) { return addr }
+    }
+    fail .Resolve
+}
+
+priv fn proxy_unix(address: str) -> Proxy needs { std.sys.Net } fails { ProxyError } {
+    if !address.starts_with("unix:") || address.len() < 6 { fail .Invalid }
+    provide { std.sys.Unix.Live } {
+        let socket = std.sys.Unix.connect(address[5..]) catch { _ => fail .Io }
+        let fd = proxy_nonblocking(move socket)?
+        return proxy_stream(move fd, false)
+    }
+}
+
+fn proxy_open(plan: ServeSet, port: u16, udp: bool) -> Proxy needs { std.sys.Net, std.sys.Dns } fails { ProxyError } {
+    if port == 0 { fail .Denied }
+    if !plan.ports.contains(port.to_u64()) {
+        if plan.socket.is_empty() || udp { fail .Denied }
+        return proxy_unix(plan.socket)?
+    }
+    let addr = std.sys.SocketAddr.localhost(port)
+    for target in plan.targets {
+        if target.port != port.to_u64() { continue }
+        if target.address.starts_with("unix:") {
+            if udp { fail .Invalid }
+            return proxy_unix(target.address)?
+        }
+        addr = proxy_destination(target.address)?
+        if addr.port() == 0 { fail .Invalid }
+        break
+    }
+    if udp {
+        let bind = if addr.is_v4() { std.sys.SocketAddr.unspecified(0) } else { std.sys.SocketAddr.unspecified_v6(0) }
+        let socket = std.sys.bind_udp(bind) catch { _ => fail .Io }
+        let fd = proxy_nonblocking(move socket)?
+        return Proxy { fd, datagram: .Some(addr), connecting: false, tx: std.bytes.Bytes.new() }
+    }
+    let started = std.sys.Net.connect_start(addr) catch { _ => fail .Io }
+    match move started {
+        .Connected { fd } => proxy_stream(move fd, false),
+        .InProgress { fd } => proxy_stream(move fd, true),
+    }
+}
+
+fn proxy_listen(mapping: Forward) -> std.os.Fd needs { std.sys.Net } fails { ProxyError } {
+    let addr = std.sys.SocketAddr.parse(mapping.listen) catch { _ => fail .Invalid }
+    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 64 }) catch { _ => fail .Io }
+    proxy_nonblocking(move listener)?
+}
+
+fn proxy_accept(listener: std.os.Fd) -> Option<Proxy> needs { std.sys.Net } fails { ProxyError } {
+    let fd = std.sys.Net.accept_nonblocking(listener) catch { e => {
+        if e.kind is .WouldBlock { return .None }
+        fail .Io
+    } }
+    .Some(proxy_stream(move fd, false))
+}
+
+fn Proxy.close(move p: Proxy) needs { std.sys.Net } {
+    let Proxy { fd, .. } = move p
+    std.sys.Net.close_quiet(move fd)
+}
+
+fn Proxy.ready(p: Proxy) -> bool { !p.connecting }
+fn Proxy.udp(p: Proxy) -> bool { p.datagram.is_some() }
+fn Proxy.pending(p: Proxy) -> bool { !p.tx.is_empty() || (p.finishing && !p.finished) }
+
+priv fn proxy_connected(fd: std.os.Fd) -> bool needs { std.sys.Net } fails { ProxyError } {
+    // SO_ERROR may still be zero before connect completes. Only inspect it
+    // after the kernel reports writability or an error.
+    if std.sys.Net.native_fd(fd) is .None { fail .Io }
+    provide { std.sys.Poll.Live } {
+        let poller = std.sys.Poll.open() catch { _ => fail .Io }
+        defer { let _ = try std.sys.Poll.close(mut poller) }
+        let token = std.sys.Token { raw: 1 }
+        std.sys.Poll.register_fd(mut poller, fd.borrow(), token, std.sys.Interest.of(.Writable)) catch { _ => fail .Io }
+        let events: Vec<std.sys.PollEvent> = []
+        let n = std.sys.Poll.wait(mut poller, mut events, .Some(0)) catch { _ => fail .Io }
+        if n == 0 { return false }
+    }
+    std.sys.Net.connect_finish(fd) catch { _ => fail .Io }
+    true
+}
+
+priv fn proxy_datagram_flush(p: Proxy, addr: std.sys.SocketAddr) -> u64 needs { std.sys.Net } fails { ProxyError } {
+    let n = std.bytes.load_u16_le(p.tx.view_of(), 0).to_u64()
+    let sent = std.sys.Net.send_to(p.fd, addr, p.tx.view_range(2, n + 2)) catch { e => {
+        if e.kind is .WouldBlock { return 0 }
+        fail .Io
+    } }
+    if sent != n { fail .Io }
+    n + 2
+}
+
+fn Proxy.turn(mut p: Proxy) needs { std.sys.Net } fails { ProxyError } {
+    if p.connecting {
+        if !proxy_connected(p.fd)? { return }
+        p.connecting = false
+    }
+    if !p.tx.is_empty() {
+        if p.datagram is .Some(addr) {
+            let used = proxy_datagram_flush(p, addr)?
+            p.tx.consume(used)
+        } else {
+            let sent = std.sys.Net.send_from(p.fd, p.tx, 0) catch { e => {
+                if e.kind is .WouldBlock { return }
+                fail .Io
+            } }
+            if sent == 0 { fail .Closed }
+            p.tx.consume(sent)
+        }
+    }
+    if p.finishing && !p.finished && p.tx.is_empty() {
+        if !p.udp() { std.sys.Net.shutdown_write(p.fd) catch { _ => fail .Io } }
+        p.finished = true
+    }
+}
+
+fn Proxy.write(mut p: Proxy, data: [u8]) needs { std.sys.Net } fails { ProxyError } {
+    if p.finishing { fail .Closed }
+    if data.len() > 1048576 - p.tx.len() { fail .Full }
+    if p.udp() {
+        if data.len() > 65535 { fail .Invalid }
+        if data.len() + 2 > 1048576 - p.tx.len() { fail .Full }
+        p.tx.push_u16_le(data.len().to_u16())
+    }
+    p.tx.push_bytes(data)
+    p.turn()?
+}
+
+fn Proxy.finish(mut p: Proxy) needs { std.sys.Net } fails { ProxyError } {
+    p.finishing = true
+    p.turn()?
+}
+
+// Only datagrams from the selected endpoint can enter the tunnel. TCP
+// returns Some([]) for EOF. For UDP that value is a valid empty packet.
+fn Proxy.read(mut p: Proxy) -> Option<Vec<u8>> needs { std.sys.Net } fails { ProxyError } {
+    p.turn()?
+    if p.connecting { return .None }
+    let out = std.bytes.Bytes.new()
+    if p.datagram is .Some(addr) {
+        let packet = std.sys.Net.recv_from(p.fd, mut out, 65535) catch { e => {
+            if e.kind is .WouldBlock { return .None }
+            fail .Io
+        } }
+        if packet.addr != addr { return .None }
+    } else {
+        let _ = std.sys.Net.recv_upto(p.fd, mut out, 1232) catch { e => {
+            if e.kind is .WouldBlock { return .None }
+            fail .Io
+        } }
+    }
+    .Some(std.bytes.Bytes.into_vec(move out))
+}

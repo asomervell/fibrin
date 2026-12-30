@@ -1,0 +1,80 @@
+// SPDX-License-Identifier: MIT
+// Copyright (C) 2017-2023 WireGuard LLC. All Rights Reserved.
+// WireGuard transport and RFC 6479 replay window. See wireguard-go fa9c992be7d8.
+namespace fibrin
+
+/// Retain exactly one mutable owner per session. Retire this state on rekey.
+struct WgSession {
+    local_index: u32
+    remote_index: u32
+    send_key: [u8; 32]
+    receive_key: [u8; 32]
+    send_count: u64 = 0
+    highest: u64 = 0
+    seen: [u64; 128]
+}
+
+priv fn wg_session(chain: [u8; 32], local: u32, remote: u32, initiator: bool) -> WgSession {
+    let keys = wg_kdf(chain, [])
+    WgSession {
+        local_index: local, remote_index: remote,
+        send_key: if initiator { keys.first } else { keys.second },
+        receive_key: if initiator { keys.second } else { keys.first },
+        seen: [0; 128],
+    }
+}
+
+fn WgSession.wipe(mut s: WgSession) {
+    std.mem.volatile_zero(mut s.send_key)
+    std.mem.volatile_zero(mut s.receive_key)
+    s.send_count = std.u64.MAX
+    s.highest = std.u64.MAX
+}
+
+priv fn wg_mark(mut s: WgSession, count: u64) -> bool {
+    if count >= std.u64.MAX - 8192 { return false }
+    let block = count / 64
+    if count > s.highest {
+        let prev = s.highest / 64
+        let n = std.num.min(block - prev, 128)
+        for delta in 0..n {
+            s.seen[(prev + delta + 1) % 128] = 0
+        }
+        s.highest = count
+    } else if s.highest - count > 8128 { return false }
+    let slot = block % 128
+    let bit: u64 = 1u64 << (count % 64)
+    if (s.seen[slot] & bit) != 0 { return false }
+    s.seen[slot] = s.seen[slot] | bit
+    true
+}
+
+fn wg_seal(mut s: WgSession, data: [u8]) -> Option<Vec<u8>> {
+    if data.len() > 65472 || s.send_count >= std.u64.MAX - 8192 { return .None }
+    let counter = s.send_count
+    s.send_count += 1
+    let padded = Vec.zeroed_u8(((data.len() + 15) / 16) * 16)
+    defer padded.zeroize()
+    padded.copy_from_slice(0, data, 0, data.len())
+    let .Some(cipher) = wg_encrypt(s.send_key, counter, [], padded) else { return .None }
+    let out: Vec<u8> = []
+    out.push_u32_le(4)
+    out.push_u32_le(s.remote_index)
+    out.push_u64_le(counter)
+    out.push_bytes(cipher)
+    .Some(out)
+}
+
+/// Returns an IPv6 packet including padding, or zero bytes for a keepalive.
+fn wg_open(mut s: WgSession, packet: [u8]) -> Option<Vec<u8>> {
+    if packet.len() < 32 || packet.len() > 65535 || std.bytes.load_u32_le(packet, 0) != 4 { return .None }
+    if std.bytes.load_u32_le(packet, 4) != s.local_index { return .None }
+    let counter = std.bytes.load_u64_le(packet, 8)
+    if counter >= std.u64.MAX - 8192 { return .None }
+    let .Some(plain) = wg_decrypt(s.receive_key, counter, [], packet[16..]) else { return .None }
+    if !wg_mark(mut s, counter) {
+        plain.zeroize()
+        return .None
+    }
+    .Some(plain)
+}

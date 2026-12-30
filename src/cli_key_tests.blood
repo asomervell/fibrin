@@ -1,0 +1,32 @@
+namespace fibrin
+
+test "saved key binds public keys and keeps the hybrid PSK prefix" {
+    provide { std.sys.Host } {
+        let .Some(saved) = cli_generate(Cli {}) else { assert false
+            return }
+        let text = std.json.encode(saved)
+        let .Some(decoded) = cli_decode_key(text, Cli {}) else { assert false
+            return }
+        assert decoded.psk.len() == 16
+        assert decoded.region_id == -1
+        assert saved.Public.ServerPublic == "nodekey:${std.enc.hex_32(std.crypto.x25519_public(decoded.private_key))}"
+        let .Some(no_psk) = cli_decode_key(text, Cli { psk: false }) else { assert false
+            return }
+        assert no_psk.psk.is_empty()
+        saved.Public.ServerPublic = "nodekey:0000"
+        assert cli_decode_key(std.json.encode(saved), Cli {}) is .None
+    }
+}
+
+test "saved keys honor disabled PSKs without relaxing the handshake" {
+    provide { std.sys.Host } {
+        let .Some(saved) = cli_generate(Cli { psk: false }) else { assert false
+            return }
+        let .Some(identity) = cli_decode_key(std.json.encode(saved), Cli {}) else { assert false
+            return }
+        assert identity.psk.is_empty()
+        assert saved.Public.Hybrid
+        assert cli_decode_key(std.json.encode(saved), Cli { explicit_psk: true }) is .None
+        assert cli_decode_key("{}", Cli {}) is .None
+    }
+}

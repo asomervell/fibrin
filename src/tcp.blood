@@ -1,0 +1,300 @@
+namespace fibrin
+
+// One IPv6 stream. The caller owns the flow, supplies a random ISN and
+// advances timers with a monotonic millisecond clock. With no window
+// scaling negotiated, every receive window fits in a 16-bit TCP header.
+struct TcpPending {
+    start: u32
+    data: Vec<u8>
+    fin: bool
+}
+
+struct TcpFlow {
+    src: Vec<u8>
+    dst: Vec<u8>
+    source: u16
+    target: u16
+    client: bool
+    established: bool = false
+    eof: bool = false
+    closed: bool = false
+    failed: bool = false
+    finished: bool = false
+    started: bool = false
+    ending: bool = false
+    fin_sent: bool = false
+    ack_due: bool = false
+    send_base: u32
+    receive_next: u32 = 0
+    window: u64 = 65535
+    mss: u64 = 1220
+    cwnd: u64 = 4880
+    cursor: u64 = 0
+    inflight: u64 = 0
+    tx: Vec<u8> = []
+    rx: Vec<u8> = []
+    pending: Vec<TcpPending> = []
+    retransmit_at: u64 = 0
+    retries: u64 = 0
+    duplicates: u64 = 0
+}
+
+fn tcp_flow(src: [u8], dst: [u8], source: u16, target: u16, isn: u32, client: bool) -> TcpFlow {
+    .{ src: ip_bytes(src), dst: ip_bytes(dst), source: source, target: target,
+       send_base: isn, client: client,
+       failed: src.len() != 16 || dst.len() != 16 || source == 0 || target == 0 }
+}
+
+// Keep arithmetic in 64 bits until reducing the result modulo 2^32.
+priv fn tcp_plus(seq: u32, step: u64) -> u32 {
+    ((seq.to_u64() + step) & 4294967295).to_u32()
+}
+
+priv fn tcp_distance(a: u32, b: u32) -> u64 {
+    (b.to_u64() + 4294967296 - a.to_u64()) & 4294967295
+}
+
+priv fn tcp_next(f: TcpFlow) -> u32 {
+    let count = f.inflight
+    if f.fin_sent && !f.finished { count += 1 }
+    tcp_plus(f.send_base, count)
+}
+
+fn tcp_push(mut f: TcpFlow, data: [u8]) -> bool {
+    if f.failed || f.ending || data.len() > 4194304 - (f.tx.len() - f.cursor) { return false }
+    if f.cursor > 65535 && f.cursor * 2 >= f.tx.len() {
+        f.tx = f.tx.slice(f.cursor, f.tx.len())
+        f.cursor = 0
+    }
+    f.tx.push_bytes(data)
+    true
+}
+
+fn tcp_finish(mut f: TcpFlow) { f.ending = true }
+
+fn tcp_take(mut f: TcpFlow) -> Vec<u8> {
+    if f.rx.len() >= 32768 && !f.eof { f.ack_due = true }
+    std.mem.take(mut f.rx)
+}
+
+priv fn tcp_frame(f: TcpFlow, seq: u32, flags: u8, data: [u8]) -> Vec<u8> {
+    tcp_packet(f.src, f.dst, f.source, f.target, seq, f.receive_next, flags,
+               (65535 - f.rx.len()).to_u16(), data)
+}
+
+priv fn tcp_syn(f: TcpFlow) -> Vec<u8> {
+    tcp_frame(f, f.send_base, if f.client { 2 } else { 18 }, [])
+}
+
+// Respond to an unopened port. Do not answer resets with a reset.
+fn tcp_reset(p: IpPacket) -> Vec<u8> {
+    if p.protocol != 6 || (p.flags & 4) != 0 { return [] }
+    if (p.flags & 16) != 0 {
+        return tcp_packet(p.dst, p.src, p.target, p.source, p.ack, 0, 4, 0, [])
+    }
+    let len = p.payload.len()
+    if (p.flags & 2) != 0 { len += 1 }
+    if (p.flags & 1) != 0 { len += 1 }
+    tcp_packet(p.dst, p.src, p.target, p.source, 0, tcp_plus(p.seq, len), 20, 0, [])
+}
+
+priv fn tcp_retry(mut f: TcpFlow, now: u64) -> bool {
+    if now < f.retransmit_at { return false }
+    if f.retries >= 9 {
+        f.failed = true
+        return false
+    }
+    f.retries += 1
+    let shift = std.num.min(f.retries, 4)
+    f.retransmit_at = now + (400 << shift)
+    true
+}
+
+priv fn tcp_handshake(mut f: TcpFlow, now: u64) -> Vec<Vec<u8>> {
+    if !f.started {
+        if !f.client { return [] }
+        f.started = true
+        f.retransmit_at = now + 1000
+    } else if !tcp_retry(mut f, now) {
+        return []
+    }
+    [tcp_syn(f)]
+}
+
+priv fn tcp_retransmit(mut f: TcpFlow, now: u64) -> Vec<Vec<u8>> {
+    if !tcp_retry(mut f, now) { return [] }
+    f.cwnd = f.mss
+    f.ack_due = false
+    if f.inflight == 0 { return [tcp_frame(f, f.send_base, 17, [])] }
+    let end = f.cursor + std.num.min(f.mss, f.inflight)
+    [tcp_frame(f, f.send_base, 24, f.tx[f.cursor..end])]
+}
+
+// At most 32 segments per turn even with an unusually small peer MSS.
+// An idle sender probes a closed window with one byte, never a burst.
+fn tcp_tick(mut f: TcpFlow, now_ms: u64) -> Vec<Vec<u8>> {
+    if f.failed { return [] }
+    if !f.established { return tcp_handshake(mut f, now_ms) }
+    let outstanding = f.inflight != 0 || (f.fin_sent && !f.finished)
+    if outstanding && now_ms >= f.retransmit_at { return tcp_retransmit(mut f, now_ms) }
+    let out: Vec<Vec<u8>> = []
+    let allowed = std.num.min(f.cwnd, f.window)
+    if allowed == 0 && !outstanding { allowed = 1 }
+    while f.inflight < allowed && out.len() < 32 && f.cursor + f.inflight < f.tx.len() {
+        let at = f.cursor + f.inflight
+        let count = std.num.min(std.num.min(allowed - f.inflight, f.mss), f.tx.len() - at)
+        out.push(tcp_frame(f, tcp_next(f), 24, f.tx[at..(at + count)]))
+        f.inflight += count
+    }
+    if f.ending && !f.fin_sent && f.cursor + f.inflight == f.tx.len() && f.inflight < allowed {
+        out.push(tcp_frame(f, tcp_next(f), 17, []))
+        f.fin_sent = true
+    }
+    if !out.is_empty() && !outstanding { f.retransmit_at = now_ms + 400 }
+    if f.ack_due && out.is_empty() { out.push(tcp_frame(f, tcp_next(f), 16, [])) }
+    f.ack_due = false
+    out
+}
+
+priv fn tcp_accept_syn(mut f: TcpFlow, p: IpPacket, now: u64) -> Vec<Vec<u8>> {
+    if (p.flags & 23) != 2 || !p.payload.is_empty() { return [] }
+    if f.started && tcp_plus(p.seq, 1) != f.receive_next { return [] }
+    f.started = true
+    f.receive_next = tcp_plus(p.seq, 1)
+    f.mss = std.num.min(1220, p.mss.to_u64())
+    f.cwnd = 4 * f.mss
+    f.window = p.window.to_u64()
+    f.retransmit_at = now + 1000
+    [tcp_syn(f)]
+}
+
+priv fn tcp_complete_handshake(mut f: TcpFlow, p: IpPacket) -> bool {
+    if !f.started || p.ack != tcp_plus(f.send_base, 1) || (p.flags & 16) == 0 { return false }
+    if (p.flags & 4) != 0 {
+        f.failed = true
+        return false
+    }
+    if f.client {
+        if (p.flags & 3) != 2 || !p.payload.is_empty() { return false }
+        f.receive_next = tcp_plus(p.seq, 1)
+        f.mss = std.num.min(1220, p.mss.to_u64())
+        f.cwnd = 4 * f.mss
+        f.ack_due = true
+    } else if p.seq != f.receive_next || (p.flags & 2) != 0 {
+        return false
+    }
+    f.send_base = p.ack
+    f.window = p.window.to_u64()
+    f.established = true
+    f.retries = 0
+    true
+}
+
+priv fn tcp_ack(mut f: TcpFlow, p: IpPacket, now: u64) -> bool {
+    let n = tcp_distance(f.send_base, p.ack)
+    if n >= 2147483648 { return true } // ACK was delayed
+    if n > tcp_distance(f.send_base, tcp_next(f)) { return false }
+    // A zero-window probe may have been discarded. Send it again before
+    // increasing the flight size, otherwise every subsequent segment gaps.
+    if n == 0 && f.inflight > 0 && f.window == 0 && p.window > 0 {
+        f.retransmit_at = now
+    }
+    if n == 0 && f.inflight > 0 && p.payload.is_empty() && f.window == p.window.to_u64() {
+        f.duplicates += 1
+        if f.duplicates == 3 { f.retransmit_at = now }
+    }
+    f.window = p.window.to_u64()
+    if n == 0 { return true }
+    if n > f.inflight { f.finished = true }
+    let accepted = std.num.min(n, f.inflight)
+    f.cursor += accepted
+    f.inflight -= accepted
+    if f.cursor == f.tx.len() {
+        f.tx.clear()
+        f.cursor = 0
+    }
+    f.send_base = p.ack
+    f.cwnd = std.num.min(65535, f.cwnd + std.num.min(accepted, f.mss))
+    f.retransmit_at = now + 400
+    f.retries = 0
+    f.duplicates = 0
+    true
+}
+
+priv fn tcp_append(mut f: TcpFlow, data: [u8], fin: bool) {
+    let n = std.num.min(65535 - f.rx.len(), data.len())
+    f.rx.push_bytes(data[0..n])
+    f.receive_next = tcp_plus(f.receive_next, n)
+    if fin && n == data.len() && f.rx.len() < 65535 {
+        f.receive_next = tcp_plus(f.receive_next, 1)
+        f.eof = true
+    }
+}
+
+priv fn tcp_stash(mut f: TcpFlow, p: IpPacket, ahead: u64) {
+    if f.pending.len() >= 64 || ahead + p.payload.len() > 65535 - f.rx.len() { return }
+    for entry in f.pending {
+        let pos = tcp_distance(f.receive_next, entry.start)
+        if pos == ahead || (pos < ahead + p.payload.len() && pos + entry.data.len() > ahead) { return }
+    }
+    f.pending.push(TcpPending { start: p.seq, data: p.payload.clone(), fin: (p.flags & 1) != 0 })
+}
+
+priv fn tcp_reassemble(mut f: TcpFlow) {
+    let i: u64 = 0
+    while i < f.pending.len() && !f.eof {
+        let skip = tcp_distance(f.pending[i].start, f.receive_next)
+        if skip >= 2147483648 {
+            i += 1
+            continue
+        }
+        let .Ok(part) = try f.pending.remove(i) else { break }
+        if skip <= part.data.len() {
+            tcp_append(mut f, part.data[skip..], part.fin)
+            i = 0
+        }
+    }
+    if f.eof { f.pending.clear() }
+}
+
+priv fn tcp_ingest(mut f: TcpFlow, p: IpPacket) {
+    let fin = (p.flags & 1) != 0
+    if p.payload.is_empty() && !fin { return }
+    f.ack_due = true
+    if f.eof { return }
+    let ahead = tcp_distance(f.receive_next, p.seq)
+    if ahead > 0 && ahead < 2147483648 {
+        tcp_stash(mut f, p, ahead)
+        return
+    }
+    let skip = tcp_distance(p.seq, f.receive_next)
+    if skip > p.payload.len() { return }
+    tcp_append(mut f, p.payload[skip..], fin)
+    tcp_reassemble(mut f)
+}
+
+fn tcp_receive(mut f: TcpFlow, p: IpPacket, now_ms: u64) -> Vec<Vec<u8>> {
+    if f.failed || p.protocol != 6 || p.src != f.dst || p.dst != f.src ||
+       p.source != f.target || p.target != f.source || p.mss == 0 { return [] }
+    if !f.established {
+        if !f.client && (p.flags & 2) != 0 { return tcp_accept_syn(mut f, p, now_ms) }
+        if !tcp_complete_handshake(mut f, p) { return [] }
+        if f.client { return tcp_tick(mut f, now_ms) }
+    }
+    if (p.flags & 4) != 0 {
+        if p.seq == f.receive_next && !f.closed { f.failed = true }
+        return []
+    }
+    if (p.flags & 2) != 0 || (p.flags & 16) == 0 {
+        return [tcp_frame(f, tcp_next(f), 16, [])]
+    }
+    let ahead = tcp_distance(f.receive_next, p.seq)
+    let behind = tcp_distance(p.seq, f.receive_next)
+    if ahead != 0 && ahead >= 65535 - f.rx.len() && behind > p.payload.len() {
+        return [tcp_frame(f, tcp_next(f), 16, [])]
+    }
+    if !tcp_ack(mut f, p, now_ms) { return [tcp_frame(f, tcp_next(f), 16, [])] }
+    tcp_ingest(mut f, p)
+    f.closed = f.eof && f.finished
+    tcp_tick(mut f, now_ms)
+}

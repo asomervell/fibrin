@@ -1,0 +1,39 @@
+namespace fibrin
+
+test "a responder promotes a new session only on authenticated traffic" {
+    provide { std.sys.Host } {
+        let a = local_identity([10u8; 32], [42u8; 16], true)?
+        let b = local_identity([20u8; 32], [42u8; 16], false)?
+        let client = Peer { node: std.slice.to_vec(b.node), disco: std.crypto.x25519_public(b.disco) }
+        let server = Peer { node: std.slice.to_vec(a.node), disco: std.crypto.x25519_public(a.disco) }
+        let first = client.start(a, 5000)?
+        let .Some(answer) = server.handshake(b, first, 5010)? else { assert false
+            return }
+        assert server.sessions.is_empty()
+        let .Some(confirm) = client.handshake(a, answer, 5011)? else { assert false
+            return }
+        let changed = confirm.clone()
+        changed[31] ^= 1
+        let _ = server.decode(b, changed, 5012)
+        assert server.sessions.is_empty()
+        let _ = server.decode(b, confirm, 5013)
+        assert server.sessions.len() == 1
+        assert client.handshake(a, answer, 5014)? is .None
+        assert server.handshake(b, first, 5100)? is .None
+        let old = server.sessions[0].local_index
+        let .Some(next) = wg_initiate(a.key, b.node, a.psk, 77, [255u8; 12], fresh(96)?) else { assert false
+            return }
+        assert server.handshake(b, next.packet, 5200)? is .Some(_)
+        assert server.sessions[0].local_index == old
+        server.expire(20000)
+        assert server.staged.is_empty()
+        assert server.sessions.len() == 1
+        server.expire(190000)
+        assert server.sessions.is_empty()
+        next.wipe()
+        client.forget()
+        server.forget()
+        a.wipe()
+        b.wipe()
+    }
+}

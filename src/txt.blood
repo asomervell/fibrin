@@ -1,0 +1,157 @@
+namespace fibrin
+
+fn txt_query(id: u16, name: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if !dns_error(name).is_empty() { return out }
+    out.push((id / 256).to_u8())
+    out.push((id % 256).to_u8())
+    out.push(1)
+    out.push(0)
+    out.push(0)
+    out.push(1)
+    for i in 0..6 { out.push(0) }
+    for label in std.text.split(name, ".") {
+        out.push(label.len().to_u8())
+        for c in label.chars() { out.push(c.to_u8()) }
+    }
+    out.push(0)
+    out.push(0)
+    out.push(16)
+    out.push(0)
+    out.push(1)
+    out
+}
+
+fn txt_word(packet: [u8], at: u64) -> u64 {
+    packet[at].to_u64() * 256 + packet[at + 1].to_u64()
+}
+
+fn txt_lower(c: u8) -> u8 {
+    if c >= 65 && c <= 90 { return c + 32 }
+    c
+}
+
+@derive(Copy)
+struct TxtName {
+    next: u64
+    matches: bool
+}
+
+// Only follow pointers into previously parsed names, at label boundaries.
+fn txt_name(packet: [u8], start: u64, query: [u8], mut known: Vec<u8>) -> Option<TxtName> {
+    let pos = start
+    let next: u64 = 0
+    let size: u64 = 0
+    let matches = true
+    let limit = start
+    for step in 0..256 {
+        if pos >= packet.len() { return .None }
+        let tag = packet[pos]
+        if next == 0 { known[pos] = 1 }
+        if tag >= 192 {
+            if pos + 1 >= packet.len() { return .None }
+            let target = (tag.to_u64() - 192) * 256 + packet[pos + 1].to_u64()
+            if target >= limit || known[target] == 0 { return .None }
+            if next == 0 { next = pos + 2 }
+            limit = target
+            pos = target
+        } else {
+            if tag > 63 { return .None }
+            let width = tag.to_u64() + 1
+            if width > packet.len() - pos || size + width > 255 { return .None }
+            for i in 0..width {
+                let q = 12 + size + i
+                if q >= query.len() - 4 || txt_lower(packet[pos + i]) != txt_lower(query[q]) {
+                    matches = false
+                }
+            }
+            size += width
+            pos += width
+            if tag == 0 {
+                if next == 0 { next = pos }
+                return .Some(TxtName { next: next, matches: matches && size == query.len() - 16 })
+            }
+        }
+    }
+    .None
+}
+
+fn txt_segments(packet: [u8], start: u64, end: u64) -> Option<Vec<u8>> {
+    if start == end { return .None }
+    let data: Vec<u8> = []
+    let pos = start
+    for step in start..end {
+        if pos == end { return .Some(data) }
+        let n = packet[pos].to_u64()
+        pos += 1
+        if n > end - pos { return .None }
+        for i in 0..n { data.push(packet[pos + i]) }
+        pos += n
+    }
+    .Some(data)
+}
+
+fn txt_value(data: [u8]) -> Option<str> {
+    let prefix: Vec<u8> = [116, 97, 105, 108, 99, 97, 116, 61, 116, 99]
+    if data.len() <= prefix.len() { return .None }
+    for i in 0..prefix.len() {
+        if data[i] != prefix[i] { return .None }
+    }
+    let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+    let value = "tc"
+    for i in prefix.len()..data.len() {
+        let c = data[i].to_u64()
+        let index: u64 = 0
+        if c >= 65 && c <= 90 { index = c - 65 }
+        else if c >= 97 && c <= 122 { index = c - 97 + 26 }
+        else if c >= 48 && c <= 57 { index = c - 48 + 52 }
+        else if c == 45 { index = 62 }
+        else if c == 95 { index = 63 }
+        else { return .None }
+        let .Some(part) = std.text.get_view(alphabet, index, index + 1) else { return .None }
+        value.push(part)
+    }
+    .Some(value)
+}
+
+fn txt_answer(packet: [u8], id: u16, name: str) -> Option<str> {
+    if packet.len() < 12 || packet.len() > 65535 { return .None }
+    if txt_word(packet, 0) != id.to_u64() || txt_word(packet, 4) != 1 { return .None }
+    if (packet[2] & 250) != 128 || (packet[3] & 79) != 0 { return .None }
+    let answers = txt_word(packet, 6)
+    let count = answers + txt_word(packet, 8) + txt_word(packet, 10)
+    if answers == 0 || count > packet.len() / 11 { return .None }
+    let query = txt_query(id, name)
+    if query.is_empty() { return .None }
+    let known: Vec<u8> = []
+    for i in 0..packet.len() { known.push(0) }
+    let .Some(question) = txt_name(packet, 12, query, mut known) else { return .None }
+    let pos = question.next
+    if !question.matches || pos + 4 > packet.len() { return .None }
+    if txt_word(packet, pos) != 16 || txt_word(packet, pos + 2) != 1 { return .None }
+    pos += 4
+    let result = ""
+    for i in 0..count {
+        let .Some(owner) = txt_name(packet, pos, query, mut known) else { return .None }
+        pos = owner.next
+        if pos + 10 > packet.len() { return .None }
+        let kind = txt_word(packet, pos)
+        let class_id = txt_word(packet, pos + 2)
+        let size = txt_word(packet, pos + 8)
+        pos += 10
+        if size > packet.len() - pos { return .None }
+        let end = pos + size
+        if kind == 16 {
+            let .Some(data) = txt_segments(packet, pos, end) else { return .None }
+            if i < answers && owner.matches && class_id == 1 {
+                if txt_value(data) is .Some(value) {
+                    if !result.is_empty() { return .None }
+                    result = value
+                }
+            }
+        }
+        pos = end
+    }
+    if pos != packet.len() || result.is_empty() { return .None }
+    .Some(result)
+}

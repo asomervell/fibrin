@@ -1,0 +1,113 @@
+namespace fibrin
+
+priv fn proxy_wait(fd: std.os.Fd, interest: std.sys.Interest) needs { std.sys.Poll } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1 }, interest)?
+    let events: Vec<std.sys.PollEvent> = []
+    assert std.sys.Poll.wait(mut poller, mut events, .Some(2000000000))? > 0
+}
+
+priv fn proxy_expect(mut p: Proxy, expected: [u8]) needs { std.sys.Net, std.sys.Poll } fails { ProxyError, std.sys.IoError } {
+    proxy_wait(p.fd, std.sys.Interest.of(.Readable))?
+    let .Some(b) = p.read()? else {
+        assert false
+        return
+    }
+    assert std.crypto.ct_eq(b, expected)
+}
+
+test "forward listener and mapped TCP service accept, drain and half close" {
+    provide { std.sys.Host } {
+        let mapping = parse_forward("127.0.0.1", "0:80") ?? fail ProxyError.Invalid
+        let ln = proxy_listen(mapping)?
+        defer std.sys.Net.close_quiet(move ln)
+        let offered = try proxy_accept(ln)
+        match move offered {
+            .Ok(.None) => ()
+            .Ok(.Some(peer)) => { peer.close()
+                assert false }
+            .Err(_) => assert false,
+        }
+        let port = std.sys.Net.local_port(ln)?
+        let plan = parse_serve("80:$port") ?? fail ProxyError.Invalid
+        let sender = proxy_open(plan, 80, false)?
+        defer sender.close()
+        sender.write("a")?
+        sender.write("bc")?
+        sender.finish()?
+        for _ in 0..4 {
+            if !sender.pending() { break }
+            proxy_wait(sender.fd, std.sys.Interest.of(.Writable))?
+            sender.turn()?
+        }
+        assert sender.ready() && !sender.pending()
+        assert (try sender.write("no")) is .Err(.Closed)
+        proxy_wait(ln, std.sys.Interest.of(.Readable))?
+        let .Some(peer) = proxy_accept(ln)? else {
+            assert false
+            return
+        }
+        defer peer.close()
+        let received: Vec<u8> = []
+        let eof = false
+        for _ in 0..4 {
+            proxy_wait(peer.fd, std.sys.Interest.of(.Readable))?
+            if peer.read()? is .Some(b) {
+                if b.is_empty() {
+                    eof = true
+                    break
+                }
+                received.push_bytes(b)
+            }
+        }
+        assert eof && std.crypto.ct_eq(received, "abc")
+        peer.write("reply")?
+        proxy_expect(mut sender, "reply")?
+        assert (try peer.write(Vec.filled<u8>(1048577, 1))) is .Err(.Full)
+    }
+}
+
+test "UDP preserves packet boundaries and empty datagrams" {
+    provide { std.sys.Host } {
+        let fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move fd)
+        let port = std.sys.Net.local_port(fd)?
+        let plan = parse_serve("53:127.0.0.1:$port") ?? fail ProxyError.Invalid
+        let client = proxy_open(plan, 53, true)?
+        defer client.close()
+        assert client.udp() && client.ready()
+        assert client.read()? is .None
+        client.write("one")?
+        client.write([])?
+        let out = std.bytes.Bytes.new()
+        proxy_wait(fd, std.sys.Interest.of(.Readable))?
+        let first = std.sys.Net.recv_from(fd, mut out, 50)?
+        proxy_wait(fd, std.sys.Interest.of(.Readable))?
+        let second = std.sys.Net.recv_from(fd, mut out, 50)?
+        assert first.len == 3 && second.len == 0 && first.addr == second.addr
+        let other = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move other)
+        assert std.sys.Net.send_to(other, first.addr, "unrelated")? == 9
+        proxy_wait(client.fd, std.sys.Interest.of(.Readable))?
+        assert client.read()? is .None
+        assert std.sys.Net.send_to(fd, first.addr, [])? == 0
+        assert std.sys.Net.send_to(fd, first.addr, "two")? == 3
+        proxy_expect(mut client, [])?
+        proxy_expect(mut client, "two")?
+    }
+}
+
+test "unauthorized services cannot open a local socket" {
+    provide { std.sys.Host } {
+        let plan = parse_serve("8080:localhost:9999") ?? fail ProxyError.Invalid
+        for udp in [false, true] {
+            let denied = try proxy_open(plan, 9999, udp)
+            match move denied {
+                .Ok(p) => { p.close()
+                    assert false }
+                .Err(e) => assert e == .Denied,
+            }
+        }
+    }
+}

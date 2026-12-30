@@ -1,40 +1,12 @@
 #!/bin/sh
-# All checks use private loopback relays, including interop with the stock binary.
 set -eu
 umask 077
 cd "$(dirname "$0")/.."
-root=$PWD
-. "$root/scripts/toolchain"
-blood=${BLOOD:-blood}
-case "$blood" in /*) ;; *) blood=$(command -v "$blood") ;; esac
-export BLOOD="$blood"
-(cd src && "$blood" check && "$blood" lint && "$blood" test --engine native)
-FIBRIN_BUILD_STOCK=1 scripts/build
-scripts/library
-(
-    cd sdk
-    export DYLD_LIBRARY_PATH="$PWD/fibrin/lib" LD_LIBRARY_PATH="$PWD/fibrin/lib"
-    "$blood" check
-    "$blood" lint
-    "$blood" test --engine native
-    "$blood" build roundtrip.main -o "$root/build/roundtrip"
-)
+compiler=${BLOOD:-blood}
+scripts/build
+"$compiler" --frozen check
+"$compiler" --frozen lint
+"$compiler" --frozen test --engine native
+"$compiler" --frozen build roundtrip.main -o "$PWD/build/roundtrip"
 python3 -E tests/sdk.py
-python3 -E tests/interop.py --stock "$root/build/stock" "$@"
-# PTY tests need a predictable login shell. Preserve the private log locally
-# because even a successful upstream test can print a bearer address.
-(
-    cd build/host
-    SHELL=/bin/sh go test -json -count=1 -timeout 10m -parallel 4 ./... > ../test-results.jsonl
-) || { echo 'Go suite failed. Inspect build/test-results.jsonl locally.' >&2; exit 1; }
-python3 - <<'PY'
-from collections import Counter
-import json
-counts = Counter()
-with open('build/test-results.jsonl') as records:
-    for line in records:
-        record = json.loads(line)
-        if 'Test' in record and '/' not in record['Test']:
-            counts[record['Action']] += 1
-print(f"Go tests passed {counts['pass']}, skipped {counts['skip']}, failed {counts['fail']}")
-PY
+exec python3 -E tests/interop.py "$@"

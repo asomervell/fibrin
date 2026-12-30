@@ -1,0 +1,124 @@
+namespace fibrin
+
+// One authenticated DERP registration and one UDP socket per node.
+// Incoming relay sources are authenticated by DERP. The overlay also checks
+// the WireGuard identity before accepting anything from the data plane.
+struct Link {
+    relay: DerpClient
+    servers: Vec<DerpServer>
+    udp: std.os.Fd
+    relay_only: bool
+    region_id: u16 = 1
+    stun: Option<std.sys.SocketAddr> = .None
+    transaction: Vec<u8> = []
+    next_stun: u64 = 0
+}
+
+fn Link.close(move link: Link) needs { std.sys.Net } {
+    let Link { relay, servers, udp, relay_only: _, region_id: _, stun: _, transaction: _, next_stun: _ } = move link
+    relay.close()
+    servers.drain_with { move s => s.close() }
+    std.sys.Net.close_quiet(move udp)
+}
+
+fn Link.step(mut link: Link) needs { std.sys.Net, std.sys.Random, std.sys.Clock } fails { Error } {
+    if link.servers.try_pop() is .Some(s) {
+        let ok = try s.turn()
+        link.servers.push_linear(move s)
+        if ok is .Err(_) { fail .Network }
+    }
+    if link.stun is .Some(dst) {
+        let now = clock_ms()
+        if now >= link.next_stun {
+            link.transaction = fresh(12)?
+            if (try std.sys.Net.send_to(link.udp, dst, stun_request(link.transaction))) is .Err(_) {
+                link.transaction.clear()
+            }
+            link.next_stun = now + 25000
+        }
+    }
+}
+
+fn Link.send(mut link: Link, node: [u8], to: Option<std.sys.SocketAddr>, data: [u8])
+        needs { std.sys.Net } fails { Error } {
+    if to is .Some(ep) {
+        if link.relay_only { return }
+        if (try std.sys.Net.send_to(link.udp, ep, data)) is .Ok(_) { return }
+        if disco_source(data) is .Some(_) { return }
+    }
+    link.relay.send(node, data) catch { _ => fail .Network }
+}
+
+fn endpoint_for(n: Relay) -> Option<std.sys.SocketAddr> needs { std.sys.Dns } {
+    if n.DERPPort < 0 || n.DERPPort > 65535 { return .None }
+    let port: u16 = if n.DERPPort == 0 { 443 } else { n.DERPPort.to_u16() }
+    if !n.IPv4.is_empty() && n.IPv4 != "none" {
+        return (try std.sys.SocketAddr.parse_ip(n.IPv4, port)).ok()
+    }
+    let .Ok(addrs) = try std.sys.Dns.resolve(n.HostName) else { return .None }
+    for ip in addrs {
+        if (try std.sys.SocketAddr.parse_ip(ip, port)) is .Ok(addr) {
+            if addr.is_v4() { return .Some(addr) }
+        }
+    }
+    .None
+}
+
+fn connect_region(regions: Vec<RelayRegion>, key: [u8; 32]) -> (DerpClient, Option<std.sys.SocketAddr>, u16)
+        needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { Error } {
+    let tries: u64 = 0
+    for r in regions {
+        for n in r.Nodes {
+            if tries >= 4 { fail .Network }
+            tries += 1
+            let .Some(ip) = endpoint_for(n) else { continue }
+            let host = if n.CertName.is_empty() { n.HostName.clone() } else { n.CertName.clone() }
+            if n.HostName == "relay.fibrin.test" && n.IPv6.starts_with("fibrin-") {
+                if n.CertName.is_empty() || n.CertName != derp_pin(n.IPv6) { continue }
+                host = n.IPv6.clone()
+            }
+            let .Ok(conn) = try derp_connect(ip, host, n.InsecureForTests, key) else { continue }
+            let stun: Option<std.sys.SocketAddr> = .None
+            if n.STUNPort >= 0 && n.STUNPort <= 65535 {
+                let port: u16 = if n.STUNPort == 0 { 3478 } else { n.STUNPort.to_u16() }
+                stun = .Some(ip.with_port(port))
+            }
+            return (move conn, stun, if r.RegionID > 0 && r.RegionID <= 65535 { r.RegionID.to_u16() } else { 0 })
+        }
+    }
+    fail .Network
+}
+
+fn open_link(mut l: Local, mut regions: Vec<RelayRegion>, relay_only: bool, advertise: str) -> Link
+        needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    let udp = std.sys.bind_udp(std.sys.SocketAddr.unspecified(0)) catch { _ => fail .Network }
+    errdefer std.sys.Net.close_quiet(move udp)
+    std.sys.Net.set_nonblocking(udp, true) catch { _ => fail .Network }
+    if !relay_only {
+        let port = std.sys.Net.local_port(udp) catch { _ => fail .Network }
+        if advertise.is_empty() {
+            let addrs = std.sys.Net.local_addrs() catch { _ => fail .Network }
+            for ip in addrs {
+                if ip.octets()[0] != 127 { l.endpoints.push(std.sys.SocketAddr.v4(ip, port)) }
+            }
+        } else {
+            let .Ok(addr) = try std.sys.SocketAddr.parse_ip(advertise, port) else { fail .Invalid }
+            l.endpoints.push(addr)
+        }
+    }
+    let servers = Vec.new_linear<DerpServer>()
+    errdefer servers.drain_with { move s => s.close() }
+    if regions.is_empty() {
+        if l.client { fail .Invalid }
+        let s = derp_start(0) catch { _ => fail .Network }
+        errdefer s.close()
+        let relay = s.register(l.key) catch { _ => fail .Network }
+        let n = Relay { HostName: "relay.fibrin.test", IPv4: "127.0.0.1", IPv6: s.host.clone(),
+                        DERPPort: s.port.to_i64(), STUNPort: s.stun_port.to_i64(), CertName: s.cert_name.clone() }
+        regions.push(RelayRegion { RegionID: 1, Nodes: [n] })
+        servers.push_linear(move s)
+        return Link { relay, servers, udp, relay_only }
+    }
+    let (relay, stun, region_id) = connect_region(regions, l.key)?
+    Link { relay, servers, udp, relay_only, region_id, stun: if relay_only { .None } else { stun } }
+}

@@ -1,0 +1,129 @@
+namespace fibrin
+
+// RFC 5389 section 15.5 uses IEEE CRC-32 XOR 0x5354554e.
+fn stun_fingerprint(packet: [u8], end: u64) -> u64 {
+    let crc: u64 = 4294967295
+    for i in 0..end {
+        crc = crc ^ packet[i].to_u64()
+        for bit in 0..8 {
+            if (crc & 1) == 1 {
+                crc = (crc >> 1) ^ 3988292384
+            } else {
+                crc = crc >> 1
+            }
+        }
+    }
+    (crc ^ 4294967295) ^ 1398035790
+}
+
+fn stun_request(id: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if id.len() != 12 { return out }
+    // The header length includes the fingerprint even during CRC calculation.
+    let header: Vec<u8> = [0, 1, 0, 20, 33, 18, 164, 66]
+    for byte in header { out.push(byte) }
+    for byte in id { out.push(byte) }
+    let software: Vec<u8> = [128, 34, 0, 8, 116, 97, 105, 108, 110, 111, 100, 101]
+    for byte in software { out.push(byte) }
+    let fingerprint = stun_fingerprint(out, out.len())
+    out.push(128)
+    out.push(40)
+    out.push(0)
+    out.push(4)
+    for i in 0..4 {
+        let shift = (3 - i) * 8
+        out.push(((fingerprint >> shift) & 255).to_u8())
+    }
+    out
+}
+
+fn stun_u16(packet: [u8], at: u64) -> u64 {
+    packet[at].to_u64() * 256 + packet[at + 1].to_u64()
+}
+
+fn stun_header_valid(packet: [u8], kind: u64) -> bool {
+    if packet.len() < 20 || packet.len() % 4 != 0 { return false }
+    if stun_u16(packet, 0) != kind || stun_u16(packet, 2) != packet.len() - 20 { return false }
+    packet[4] == 33 && packet[5] == 18 && packet[6] == 164 && packet[7] == 66
+}
+
+// Attribute lengths exclude padding. A fingerprint, when present, must be last.
+fn stun_attributes_valid(packet: [u8]) -> bool {
+    let at: u64 = 20
+    while at < packet.len() {
+        if packet.len() - at < 4 { return false }
+        let kind = stun_u16(packet, at)
+        let size = stun_u16(packet, at + 2)
+        let padded = ((size + 3) / 4) * 4
+        if padded > packet.len() - at - 4 { return false }
+        if kind == 32808 {
+            if size != 4 || at + 8 != packet.len() { return false }
+            let received = stun_u16(packet, at + 4) * 65536 + stun_u16(packet, at + 6)
+            return received == stun_fingerprint(packet, at)
+        }
+        at += 4 + padded
+    }
+    true
+}
+
+fn stun_address(packet: [u8], at: u64, encoded: bool) -> Option<std.sys.SocketAddr> {
+    let port = stun_u16(packet, at + 6)
+    let bits = stun_u16(packet, at + 8) * 65536 + stun_u16(packet, at + 10)
+    if encoded {
+        port = port ^ 8466
+        bits = bits ^ 554869826
+    }
+    if port == 0 || bits == 0 || bits == 4294967295 { return .None }
+    let ip = std.sys.Ipv4Addr.from_bits(bits.to_u32())
+    .Some(std.sys.SocketAddr.v4(ip, port.to_u16()))
+}
+
+fn stun_response(packet: [u8], id: [u8]) -> Option<std.sys.SocketAddr> {
+    if id.len() != 12 || !stun_header_valid(packet, 257) { return .None }
+    for i in 0..12 {
+        if packet[8 + i] != id[i] { return .None }
+    }
+    if !stun_attributes_valid(packet) { return .None }
+    let mapped: Option<std.sys.SocketAddr> = .None
+    let xor_mapped: Option<std.sys.SocketAddr> = .None
+    let at: u64 = 20
+    while at < packet.len() {
+        let kind = stun_u16(packet, at)
+        let size = stun_u16(packet, at + 2)
+        if kind == 32 || kind == 1 {
+            if size < 4 || packet[at + 4] != 0 { return .None }
+            let family = packet[at + 5]
+            if family == 1 {
+                if size != 8 { return .None }
+                let .Some(addr) = stun_address(packet, at, kind == 32) else { return .None }
+                if kind == 32 {
+                    xor_mapped = .Some(addr)
+                } else {
+                    mapped = .Some(addr)
+                }
+            } else if family != 2 || size != 20 {
+                return .None
+            }
+        }
+        at += 4 + ((size + 3) / 4) * 4
+    }
+    if xor_mapped is .Some(addr) { return .Some(addr) }
+    mapped
+}
+
+fn stun_reply(request: [u8], peer: std.sys.SocketAddr) -> Option<Vec<u8>> {
+    if !stun_header_valid(request, 1) || !stun_attributes_valid(request) { return .None }
+    let .V4 { ip, port } = peer else { return .None }
+    let bits = ip.bits().to_u64()
+    if port == 0 || bits == 0 || bits == 4294967295 { return .None }
+    let out: Vec<u8> = [1, 1, 0, 12]
+    for i in 4..20 { out.push(request[i]) }
+    let attr: Vec<u8> = [0, 32, 0, 8, 0, 1]
+    for byte in attr { out.push(byte) }
+    let encoded_port = port.to_u64() ^ 8466
+    out.push((encoded_port >> 8).to_u8())
+    out.push((encoded_port & 255).to_u8())
+    let octets = ip.octets()
+    for i in 0..4 { out.push(octets[i] ^ request[4 + i]) }
+    .Some(out)
+}

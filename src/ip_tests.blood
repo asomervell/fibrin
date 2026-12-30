@@ -1,0 +1,38 @@
+namespace fibrin
+
+fn ip_test_a() -> Vec<u8> { [253, 122, 17, 92, 161, 224, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1] }
+fn ip_test_b() -> Vec<u8> { [253, 122, 17, 92, 161, 224, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2] }
+
+test "UDP odd-length independent checksum and padding" {
+    let raw = udp_packet(ip_test_a(), ip_test_b(), 12345, 80, "hello")
+    let expected: Vec<u8> = [96, 0, 0, 0, 0, 13, 17, 64, 253, 122, 17, 92, 161, 224, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 253, 122, 17, 92, 161, 224, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 48, 57, 0, 80, 0, 13, 42, 7, 104, 101, 108, 108, 111]
+    assert expected == raw
+    for i in 0..raw.len() { assert ip_parse(raw[0..i]) is .None }
+    raw.push(0)
+    let .Some(p) = ip_parse(raw) else { assert false
+        return }
+    assert p.protocol == 17 && p.target == 80 && p.source == 12345
+    assert p.payload == std.bytes.of_str("hello")
+    raw[48] = 0
+    assert ip_parse(raw) is .None
+}
+
+test "TCP SYN independent checksum and MSS" {
+    let raw = tcp_packet(ip_test_a(), ip_test_b(), 12345, 80, 4294967294, 0, 2, 65535, [])
+    let expected: Vec<u8> = [96, 0, 0, 0, 0, 24, 6, 64, 253, 122, 17, 92, 161, 224, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 253, 122, 17, 92, 161, 224, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 48, 57, 0, 80, 255, 255, 255, 254, 0, 0, 0, 0, 96, 2, 255, 255, 7, 29, 0, 0, 2, 4, 4, 196]
+    assert expected == raw
+    let .Some(p) = ip_parse(raw) else { assert false
+        return }
+    assert p.protocol == 6 && p.flags == 2 && p.mss == 1220
+    raw[23] = 7
+    assert ip_parse(raw) is .None
+}
+
+test "datagram limits and invalid addresses" {
+    assert udp_packet([], [], 5, 6, "x").is_empty()
+    let payload = Vec.filled<u8>(1232, 7)
+    assert ip_parse(udp_packet(ip_test_a(), ip_test_b(), 10, 30, payload)) is .Some(_)
+    payload.push(0)
+    assert udp_packet(ip_test_a(), ip_test_b(), 10, 30, payload).is_empty()
+    assert ip_parse(udp_packet(ip_test_a(), ip_test_b(), 10, 30, [])) is .Some(_)
+}

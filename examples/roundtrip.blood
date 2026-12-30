@@ -1,0 +1,75 @@
+namespace roundtrip
+
+// A peer must be serving TCP and UDP echo on port 8181.
+priv fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1000000 }
+
+priv fn exchange(mut peer: fibrin.Network, proto: fibrin.Protocol, deadline: u64)
+        needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { fibrin.Error } {
+    let remote = peer.remote()
+    let .Some(id) = peer.streams.dial(remote, proto, 8181, now_ms()) else { fail .Limit }
+    let message = if proto == .Tcp { "TCP echo" } else { "UDP echo" }
+    if !peer.streams.send(id, message) { fail .Limit }
+    // Closing only our write side still lets us read the full reply.
+    if proto == .Tcp { peer.streams.finish(id) }
+    let reply: Vec<u8> = []
+    while now_ms() < deadline {
+        let _ = peer.turn()?
+        if peer.streams.failed(id) { fail .Closed }
+        if peer.streams.read(id) is .Some(bytes) {
+            reply.push_bytes(bytes)
+            if reply.len() > message.len() { fail .Invalid }
+            if proto == .Udp { break }
+        }
+        if peer.streams.closed(id) { break }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    if now_ms() >= deadline { fail .Timeout }
+    if reply != std.bytes.of_str(message) { fail .Invalid }
+    if proto == .Tcp && !peer.streams.eof(id) { fail .Closed }
+    peer.streams.remove(id)
+}
+
+priv fn run(address: str)
+        needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns }
+        fails { fibrin.Error } {
+    let deadline = now_ms() + 20000
+    let random = std.sys.Random.bytes(32) catch { _ => fail .Random }
+    defer random.zeroize()
+    let cfg = fibrin.Config { key: [0u8; 32], address: address.clone() }
+    defer std.mem.volatile_zero(mut cfg.key)
+    let _ = std.slice.copy_bytes(mut cfg.key, random)
+    cfg.key[0] = cfg.key[0] & 248
+    cfg.key[31] = (cfg.key[31] & 127) | 64
+    let peer = fibrin.Network.open(cfg)?
+    defer peer.close()
+    let local = std.crypto.x25519_public(cfg.key)
+    let remote = peer.remote()
+    // The first ten public-key bytes distinguish the peer IPv6 addresses.
+    if remote.len() != 32 || std.slice.eq(local[0..10], remote[0..10]) { fail .Invalid }
+    while !peer.ready() {
+        if now_ms() >= deadline { fail .Timeout }
+        let _ = peer.turn()?
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    exchange(mut peer, .Tcp, deadline)?
+    exchange(mut peer, .Udp, deadline)?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() != 1 || !args[0].starts_with("tc") {
+            std.sys.Stdio.eprintln("Usage: roundtrip <tc-address>")
+            return 2
+        }
+        run(args[0]) catch { err => {
+            std.sys.Stdio.eprintln("Round trip failed: $err")
+            return 1
+        } }
+        std.sys.Stdio.write_out("Blood TCP and UDP round trips passed\n") catch { _ => {
+            std.sys.Stdio.eprintln("Cannot write result")
+            return 1
+        } }
+        return 0
+    }
+}

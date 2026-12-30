@@ -8,7 +8,6 @@ build/
 *.crt
 __pycache__/
 .DS_Store
-sdk/fibrin/lib/
 *.private.json
 *.dylib
 *.a

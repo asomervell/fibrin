@@ -1,0 +1,67 @@
+namespace fibrin
+
+// Copyright (c) Tailscale Inc & contributors
+// SPDX-License-Identifier: BSD-3-Clause
+// cmd/tailcat/perf.go at 755f7077.
+struct PerfOptions { params: PerfParams, timeout: u64 = 10000, via: bool = false, json: bool = false }
+
+priv fn perf_number(s: str, duration: bool) -> Option<u64> {
+    if s == "0" { return .Some(0) }
+    let multiplier: f64 = 1.0
+    let len = s.len()
+    let scales: Vec<str> = if duration { ["ms","s","m","h"] } else { ["k","m","g"] }
+    let values: Vec<f64> = if duration { [1000000.0,1000000000.0,60000000000.0,3600000000000.0] } else { [1000.0,1000000.0,1000000000.0] }
+    for i in 0..scales.len() {
+        if std.text.ascii_lower_str(s).ends_with(scales[i]) {
+            len -= scales[i].len()
+            multiplier = values[i]
+            break
+        }
+    }
+    if duration && len == s.len() { return .None }
+    let .Ok(n) = try std.num.parse_f64(s[0..len]) else { return .None }
+    let v = n * multiplier
+    if !(v >= 0.0 && v <= 1000000000000000.0) { return .None }
+    .Some(v.to_u64())
+}
+
+fn perf_args(args: Vec<str>) -> Option<PerfOptions> {
+    let c = PerfOptions { params: PerfParams { proto: "tcp", dir: "up", duration: 10000000000,
+                                                interval: 1000000000, streams: 1 } }
+    let paced = false
+    for arg in args {
+        if arg == "--udp" { c.params.proto = "udp"
+            continue }
+        if arg == "--via-derp" { c.via = true
+            continue }
+        if arg == "--json" { c.json = true
+            continue }
+        if arg == "--reverse" || arg == "--bidir" {
+            if c.params.dir != "up" { return .None }
+            c.params.dir = if arg == "--reverse" { "down" } else { "both" }
+            continue
+        }
+        let .Ok(f) = try std.text.split_once(arg, "=") else { return .None }
+        let duration = f.before == "--time" || f.before == "--interval" || f.before == "--timeout"
+        let .Some(value) = perf_number(f.after, duration) else { return .None }
+        match f.before {
+            "--time" => c.params.duration = value,
+            "--timeout" => c.timeout = value / 1000000,
+            "--interval" => c.params.interval = value,
+            "--length" => c.params.length = value,
+            "--parallel" => c.params.streams = value,
+            "--bitrate" => { c.params.bitrate = value
+                paced = true },
+            "--bytes" => {
+                if value == 0 { return .None }
+                c.params.bytes = value
+            },
+            _ => return .None,
+        }
+    }
+    if c.params.proto == "udp" && !paced { c.params.bitrate = 1000000 }
+    if c.params.length == 0 { c.params.length = if c.params.proto == "udp" { 1232 } else { 131072 } }
+    if c.params.bytes != 0 { c.params.duration = 0 }
+    if !perf_valid(c.params) { return .None }
+    .Some(c)
+}

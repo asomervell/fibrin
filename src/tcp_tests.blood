@@ -1,0 +1,213 @@
+namespace fibrin
+
+priv fn tcp_test_client() -> TcpFlow {
+    tcp_flow(ip_test_a(), ip_test_b(), 12345, 80, 4294967294, true)
+}
+
+priv fn tcp_test_server() -> TcpFlow {
+    tcp_flow(ip_test_b(), ip_test_a(), 80, 12345, 909, false)
+}
+
+priv fn tcp_test_input(mut f: TcpFlow, wire: [u8], now: u64) -> Vec<Vec<u8>> {
+    let .Some(p) = ip_parse(wire) else { assert false
+        return [] }
+    tcp_receive(mut f, p, now)
+}
+
+priv fn tcp_test_connect(mut c: TcpFlow, mut s: TcpFlow) {
+    let syn = tcp_tick(mut c, 0)
+    assert syn.len() == 1
+    let reply = tcp_test_input(mut s, syn[0], 1)
+    let ack = tcp_test_input(mut c, reply[0], 2)
+    let done = tcp_test_input(mut s, ack[0], 3)
+    assert c.established && s.established
+    assert done.is_empty()
+}
+
+test "TCP lost handshake and FIN are retransmitted and half close is directional" {
+    let c = tcp_test_client()
+    let s = tcp_test_server()
+    let syn = tcp_tick(mut c, 0)
+    assert tcp_tick(mut c, 10).is_empty()
+    let retry = tcp_tick(mut c, 2000)
+    assert syn == retry
+    let synack = tcp_test_input(mut s, retry[0], 2001)
+    assert synack == tcp_tick(mut s, 4001)
+    let ack = tcp_test_input(mut c, synack[0], 4002)
+    assert tcp_test_input(mut s, ack[0], 4003).is_empty()
+    tcp_finish(mut c)
+    assert !tcp_push(mut c, "later")
+    let fin = tcp_tick(mut c, 5000)
+    assert fin == tcp_tick(mut c, 7000)
+    let finish = tcp_test_input(mut s, fin[0], 7001)
+    assert s.eof && !s.closed
+    let _ = tcp_test_input(mut c, finish[0], 7002)
+    assert c.finished && !c.eof
+    assert tcp_push(mut s, "reply")
+    tcp_finish(mut s)
+    let frames = tcp_tick(mut s, 7010)
+    for data in frames {
+        for answer in tcp_test_input(mut c, data, 7011) {
+            let _ = tcp_test_input(mut s, answer, 7012)
+        }
+    }
+    assert tcp_take(mut c) == std.bytes.of_str("reply")
+    assert c.closed && s.closed && !c.failed && !s.failed
+}
+
+test "TCP reordered data and duplicates are reassembled once over sequence wrap" {
+    let c = tcp_test_client()
+    let s = tcp_test_server()
+    tcp_test_connect(mut c, mut s)
+    let data = Vec.filled<u8>(3000, 42)
+    data[1800] = 3
+    assert tcp_push(mut c, data)
+    let frames = tcp_tick(mut c, 5)
+    assert frames.len() == 3
+    let _ = tcp_test_input(mut s, frames[2], 6)
+    let _ = tcp_test_input(mut s, frames[1], 7)
+    assert tcp_take(mut s).is_empty()
+    let _ = tcp_test_input(mut s, frames[1], 8)
+    let retransmit = tcp_tick(mut c, 2005)
+    let reply = tcp_test_input(mut s, retransmit[0], 2006)
+    assert tcp_take(mut s) == data
+    let _ = tcp_test_input(mut c, reply[0], 2007)
+    assert tcp_tick(mut c, 5000).is_empty()
+    let _ = tcp_test_input(mut s, frames[0], 5001)
+    assert tcp_take(mut s).is_empty()
+}
+
+test "TCP ignores RSTs for a different tuple or sequence and handles live reset" {
+    let c = tcp_test_client()
+    let s = tcp_test_server()
+    tcp_test_connect(mut c, mut s)
+    let ports: Vec<u16> = [81, 80]
+    for port in ports {
+        let rst = tcp_packet(ip_test_b(), ip_test_a(), port, 12345, 909, 0, 4, 0, [])
+        let _ = tcp_test_input(mut c, rst, 5)
+        assert !c.failed
+    }
+    let rst = tcp_packet(ip_test_b(), ip_test_a(), 80, 12345, 910, 0, 4, 0, [])
+    let _ = tcp_test_input(mut c, rst, 6)
+    assert c.failed
+}
+
+test "TCP zero window pauses transmission until application drains" {
+    let c = tcp_test_client()
+    let s = tcp_test_server()
+    tcp_test_connect(mut c, mut s)
+    let data = Vec.filled<u8>(131081, 99)
+    data[65535] = 27
+    assert tcp_push(mut c, data)
+    tcp_finish(mut c)
+    let pending = tcp_tick(mut c, 4)
+    let now: u64 = 5
+    let first: Vec<u8> = []
+    while !s.eof && now < 200 {
+        let next: Vec<Vec<u8>> = []
+        for wire in pending {
+            for ack in tcp_test_input(mut s, wire, now) {
+                next.append_move(tcp_test_input(mut c, ack, now))
+            }
+        }
+        pending = std.mem.take(mut next)
+        if pending.is_empty() && !s.eof {
+            assert s.rx.len() == 65535
+            assert c.window == 0
+            first.push_bytes(tcp_take(mut s))
+            for ack in tcp_tick(mut s, now) {
+                pending.append_move(tcp_test_input(mut c, ack, now))
+            }
+            assert !pending.is_empty()
+        }
+        now += 1
+    }
+    first.push_bytes(tcp_take(mut s))
+    assert s.eof && c.finished
+    assert first == data
+}
+
+test "TCP client sends data on final handshake ACK and listener observes ordered FIN" {
+    let c = tcp_test_client()
+    let s = tcp_test_server()
+    assert tcp_push(mut c, "preamble")
+    tcp_finish(mut c)
+    let syn = tcp_tick(mut c, 1)
+    let synack = tcp_test_input(mut s, syn[0], 2)
+    let frames = tcp_test_input(mut c, synack[0], 3)
+    assert frames.len() == 2
+    let _ = tcp_test_input(mut s, frames[0], 4)
+    assert tcp_take(mut s) == std.bytes.of_str("preamble")
+    assert s.established && !s.eof
+    let _ = tcp_test_input(mut s, frames[1], 5)
+    assert s.eof
+}
+
+test "TCP listener refuses unopened port and retransmit budget is finite" {
+    let c = tcp_test_client()
+    let syn = tcp_tick(mut c, 1)
+    let .Some(open) = ip_parse(syn[0]) else { assert false
+        return }
+    let wire = tcp_reset(open)
+    let .Some(reset) = ip_parse(wire) else { assert false
+        return }
+    assert tcp_reset(reset).is_empty()
+    assert tcp_receive(mut c, reset, 2).is_empty()
+    assert c.failed
+    let stale = tcp_test_client()
+    for i in 0..16 { let _ = tcp_tick(mut stale, 7000 * i) }
+    assert stale.failed && !stale.established
+}
+
+test "TCP out of order FIN and overlap with already received bytes" {
+    let c = tcp_test_client()
+    let s = tcp_test_server()
+    tcp_test_connect(mut c, mut s)
+    let fin = tcp_packet(ip_test_b(), ip_test_a(), 80, 12345, 918, 4294967295, 17, 200, [])
+    let first = tcp_packet(ip_test_b(), ip_test_a(), 80, 12345, 910, 4294967295, 24, 200, "first")
+    let second = tcp_packet(ip_test_b(), ip_test_a(), 80, 12345, 913, 4294967295, 24, 200, "st123")
+    let _ = tcp_test_input(mut c, fin, 4)
+    assert !c.eof
+    let _ = tcp_test_input(mut c, first, 5)
+    assert !c.eof
+    let _ = tcp_test_input(mut c, second, 6)
+    assert c.eof
+    assert tcp_take(mut c) == std.bytes.of_str("first123")
+}
+
+test "TCP megabyte transfer survives data loss, duplicate ACKs and late segments" {
+    let c = tcp_test_client()
+    let s = tcp_test_server()
+    tcp_test_connect(mut c, mut s)
+    let data = Vec.filled<u8>(1048613, 23)
+    for i in 0..800 { data[i * 1234] = (i % 251).to_u8() }
+    assert tcp_push(mut c, data)
+    tcp_finish(mut c)
+    let pending = tcp_tick(mut c, 4)
+    let now: u64 = 5
+    let received: Vec<u8> = []
+    let packet: u64 = 0
+    let dropped = false
+    while !c.finished && now < 30000 {
+        let next: Vec<Vec<u8>> = []
+        for i in 0..pending.len() {
+            packet += 1
+            if packet % 99 == 4 {
+                dropped = true
+                continue
+            }
+            let at = if now % 3 == 0 { pending.len() - i - 1 } else { i }
+            for ack in tcp_test_input(mut s, pending[at], now) {
+                next.append_move(tcp_test_input(mut c, ack, now))
+                if packet % 41 == 10 { next.append_move(tcp_test_input(mut c, ack, now)) }
+            }
+        }
+        received.push_bytes(tcp_take(mut s))
+        now += 20
+        for ack in tcp_tick(mut s, now) { next.append_move(tcp_test_input(mut c, ack, now)) }
+        next.append_move(tcp_tick(mut c, now))
+        pending = std.mem.take(mut next)
+    }
+    assert dropped && c.finished && s.eof
+    assert received == data
+}

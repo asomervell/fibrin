@@ -1,0 +1,183 @@
+namespace fibrin
+
+priv fn publish_address(address: str, json: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { Error } {
+    if std.sys.Env.var("TAILCAT_ADDR_FILE") is .Some(path) {
+        if !cli_write_new(path, address) { fail .Invalid }
+    }
+    std.sys.Stdio.eprintln(address)
+    if json {
+        std.sys.Stdio.write_out("{\"listenAddr\":${std.json.encode(address)}}\n") catch { _ => fail .Closed }
+    }
+}
+
+priv fn receive_once(mut n: Network) needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Error } {
+    let id: u64 = 0
+    let done: u64 = 0
+    while true {
+        let incoming = n.turn()?
+        if id == 0 && !incoming.is_empty() { id = incoming[0] }
+        if id != 0 {
+            if n.streams.failed(id) { fail .Closed }
+            while n.streams.read(id) is .Some(data) {
+                std.sys.Stdio.write_out(data) catch { _ => fail .Closed }
+                if n.streams.protocol(id) == .Some(Protocol.Udp) { return }
+            }
+            if n.streams.eof(id) && done == 0 {
+                n.streams.finish(id)
+                done = clock_ms()
+            }
+            if done > 0 && (n.streams.closed(id) || clock_ms() > done + 3000) { return }
+        }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+}
+
+priv fn connected(mut n: Network, c: Cli) needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Error } {
+    let start = clock_ms()
+    while clock_ms() < start + c.timeout_ms {
+        let _ = n.turn()?
+        if n.ready() && (!c.until_direct || n.direct().is_some()) {
+            if c.command == "ping" {
+                let route = match n.direct() {
+                    .Some(addr) => addr.text(),
+                    .None => "DERP(relay)",
+                }
+                std.sys.Stdio.write_out("pong in ${clock_ms() - start}ms via $route\n") catch { _ => fail .Closed }
+            }
+            return
+        }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    fail .Timeout
+}
+
+priv fn pipe_client(mut n: Network, c: Cli)
+        needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Poll } fails { Error } {
+    let remote = n.remote()
+    let protocol: Protocol = if c.udp { .Udp } else { .Tcp }
+    let .Some(id) = n.streams.dial(remote, protocol, c.port, clock_ms()) else { fail .Limit }
+    let poll = std.sys.Poll.open() catch { _ => fail .Network }
+    defer map_close(mut poll)
+    let events: Vec<std.sys.PollEvent> = []
+    let watch = (try std.sys.Poll.register(mut poll, 0, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))) is .Ok(_)
+    let input = std.bytes.Bytes.with_capacity(65536)
+    let sent: u64 = 0
+    let opened = clock_ms()
+    while true {
+        let _ = n.turn()?
+        if n.streams.failed(id) { fail .Closed }
+        while n.streams.read(id) is .Some(data) {
+            std.sys.Stdio.write_out(data) catch { _ => fail .Closed }
+            if c.udp { return }
+        }
+        if n.streams.closed(id) { return }
+        if !n.streams.ready(id) && clock_ms() > opened + c.timeout_ms { fail .Timeout }
+        events.clear()
+        let available = !watch || (std.sys.Poll.wait(mut poll, mut events, .Some(0)) ?? 0) > 0
+        if sent == 0 && n.streams.writable(id) && available {
+            input.clear()
+            let count = std.sys.Stdio.read_in_max(mut input, if c.udp { 1232 } else { 65536 }) catch { _ => fail .Closed }
+            if count == 0 {
+                sent = clock_ms()
+                if !c.udp { n.streams.finish(id) }
+            } else if !n.streams.send(id, input.view_of()) { fail .Limit }
+        }
+        if c.udp && sent != 0 && clock_ms() > sent + 500 { return }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+}
+
+priv fn serve_proxies(mut n: Network, plan: ServeSet, c: Cli)
+        needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Error } {
+    if c.command == "socks" {
+        let socks = socks_start(c.bind, c.port) catch { _ => fail .Network }
+        defer socks.close()
+        let remote = n.remote()
+        while true {
+            let _ = n.turn()?
+            socks.turn(mut n.streams, remote, clock_ms()) catch { _ => fail .Network }
+            std.sys.Clock.sleep(std.time.millis(1))
+        }
+    }
+    let forwards: Vec<Forward> = []
+    if c.command == "forward" {
+        for spec in std.text.split(c.spec, ",") {
+            let .Some(mapping) = parse_forward(c.bind, spec) else { fail .Invalid }
+            forwards.push(mapping)
+        }
+    }
+    let pump = pump_new(plan, forwards) catch { _ => fail .Network }
+    defer pump.close()
+    let perf = PerfServer {}
+    let benchmark = plan.services.contains("perf")
+    let remote = n.remote()
+    while true {
+        let incoming = n.turn()?
+        let proxy_ids: Vec<u64> = []
+        let perf_ids: Vec<u64> = []
+        for id in incoming {
+            if benchmark && n.streams.port(id) == perf_port() { perf_ids.push(id) }
+            else { proxy_ids.push(id) }
+        }
+        if benchmark { perf_server(mut n.streams, perf_ids, mut perf, clock_ms()) }
+        pump.turn(mut n.streams, proxy_ids, remote, clock_ms()) catch { _ => fail .Network }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+}
+
+priv fn application(c: Cli)
+        needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns,
+                std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { Error } {
+    if c.command == "relay" {
+        derp_serve(c.port) catch { _ => fail .Network }
+        return
+    }
+    let .Some(key) = cli_identity(c) else { fail .Invalid }
+    defer std.mem.volatile_zero(mut key.private_key)
+    defer key.psk.zeroize()
+    let serving = c.command == "serve"
+    let .Some(plan) = parse_serve(if serving { c.spec.clone() } else { "" }) else { fail .Invalid }
+    let ports: Vec<u16> = []
+    for service in plan.services {
+        if service != "perf" || plan.ports.contains(perf_port().to_u64()) { fail .Unavailable }
+        ports.push(perf_port())
+    }
+    for p in plan.ports { ports.push(p.to_u16()) }
+    let allow: Vec<str> = if c.allow.is_empty() { [] } else { std.text.split(c.allow, ",") }
+    let url = if c.derpmap_url.is_empty() { std.sys.Env.var("TAILCAT_DERPMAP_URL") ?? "" } else { c.derpmap_url.clone() }
+    let local = url == "none" || std.sys.Env.var("TS_DEBUG_TAILCAT_LOCAL_DERP") == .Some("1")
+    let only = std.sys.Env.var("TS_DEBUG_ALWAYS_USE_DERP") == .Some("1")
+    let config = Config { key: key.private_key, psk: key.psk.clone(), disable_psk: key.psk.is_empty(), address: c.address.clone(), allow, ports,
+        any_port: serving && (c.spec.is_empty() || !plan.socket.is_empty()), advertise: c.advertise.clone(),
+        relay_only: only, local_relay: local, full_address: c.full_address, region_id: key.region_id, derp_map_url: url, regions: key.regions.clone() }
+    defer std.mem.volatile_zero(mut config.key)
+    defer config.psk.zeroize()
+    let n = Network.open(config)?
+    defer n.close()
+    if serving {
+        publish_address(n.address, c.json)?
+        if c.spec.is_empty() { return receive_once(mut n)? }
+    } else {
+        if c.command == "perf" { return perf_client(mut n, c.perf)? }
+        connected(mut n, c)?
+        if c.command == "ping" { return }
+        if c.command == "pipe" { return pipe_client(mut n, c)? }
+    }
+    serve_proxies(mut n, plan, c)?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let .Some(c) = cli_args(std.os.args()) else { return cli_error("Invalid arguments. Try fibrin --help") }
+        if c.address.contains(".") {
+            let .Some(address) = resolve_name(c.address) else { return cli_error("Cannot resolve Tailcat address") }
+            c.address = address
+        }
+        if cli_builtin(c) is .Some(code) { return code }
+        application(c) catch { err => {
+            if err == .Handshake { return cli_error("Fibrin requires a hybrid ML-KEM-768 address") }
+            return cli_error("Fibrin failed: $err")
+        } }
+        return 0
+    }
+}

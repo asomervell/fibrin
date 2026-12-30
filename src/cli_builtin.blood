@@ -1,0 +1,120 @@
+namespace fibrin
+
+// Copyright (c) Tailscale Inc & contributors
+// SPDX-License-Identifier: BSD-3-Clause
+// Command and key format from Tailcat 755f7077.
+priv fn cli_help() -> str {
+    """
+fibrin — hybrid ML-KEM-768 WireGuard connections
+
+  fibrin [--key=new]                       receive one stream on stdout
+  fibrin [--key=name] ADDRESS [PORT]       pipe a stream (port 1 by default)
+  fibrin serve [--allow=PUBLIC_KEY,...] [--full-address] [--json] [PORT,...]
+  fibrin forward [--bind=127.0.0.1] ADDRESS [LOCAL:]PORT
+  fibrin ping [--until-direct] [--timeout=10s] ADDRESS
+  fibrin socks [--listen=127.0.0.1:0] ADDRESS
+  fibrin serve perf
+  fibrin perf [--time=10s] [--udp] [--reverse|--bidir] [--json] ADDRESS
+  fibrin relay [PORT]
+  fibrin parse ADDRESS
+  fibrin genkey --key=<name> [--client] [--force] [--region=auto|ID]
+  fibrin genkey --list
+  fibrin genkey --delete --key=<name>
+
+Use --derpmap-url=none for a disposable loopback relay. For a running
+local relay, use --relay=127.0.0.1:MAP_PORT. Use --advertise=IP for direct UDP.
+Use --udp for datagrams. Hybrid key exchange is mandatory.
+A server address normally includes a pre-shared key. Keep it and parse output
+private. Restrict clients with --allow before sharing a service.
+"""
+}
+
+priv fn cli_emit(text: str) -> u8 needs { std.sys.Stdio } {
+    if (try std.sys.Stdio.write_out(text)) is .Err(_) { return 1 }
+    if (try std.sys.Stdio.write_out("\n")) is .Err(_) { return 1 }
+    0
+}
+
+priv fn cli_error(text: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(text)
+    1
+}
+
+priv fn cli_write_new(path: str, data: [u8]) -> bool needs { std.sys.Fs } {
+    let file = std.path.OsPath.from_str(path)
+    let .Ok(fd) = try std.sys.Fs.open_mode_os(file, .CreateNew, 384) else { return false }
+    let written = (try std.sys.Fs.write_all(fd, data)) is .Ok(_)
+    let synced = written && (try std.sys.Fs.sync(fd, .Stable)) is .Ok(_)
+    let closed = (try std.sys.Fs.close(move fd)) is .Ok(_)
+    synced && closed
+}
+
+// A force replacement must never inherit permissive bits from the old file
+// or follow a symlink. Create a private sibling and rename it over the target.
+priv fn cli_save(path: str, data: [u8], force: bool) -> bool needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    if !force { return cli_write_new(path, data) }
+    let .Ok(bytes) = try std.sys.Random.bytes(16) else { return false }
+    let temp = "$path.${std.enc.hex_str(bytes)}.tmp"
+    if !cli_write_new(temp, data) { return false }
+    if (try std.sys.Fs.rename(temp, path)) is .Ok(_) { return true }
+    if (try std.sys.Fs.remove(temp)) is .Err(_) { std.sys.Stdio.eprintln("Cannot remove temporary private key") }
+    false
+}
+
+priv fn cli_list() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let .Some(dir) = cli_key_dir() else { return cli_error("Cannot determine key directory") }
+    let .Ok(exists) = try std.sys.Fs.exists(dir) else { return cli_error("Cannot inspect key directory") }
+    if !exists { return 0 }
+    let .Ok(entries) = try std.sys.Fs.list(dir) else { return cli_error("Cannot list key directory") }
+    for entry in entries {
+        if entry.kind != .File { continue }
+        if (try std.text.strip_suffix(entry.name, ".private.json")) is .Ok(name) {
+            if cli_emit(name) != 0 { return 1 }
+        }
+    }
+    0
+}
+
+priv fn cli_genkey(c: Cli) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Random } {
+    if c.list_keys { return cli_list() }
+    if c.key.is_empty() {
+        return cli_error("genkey requires --key=<name>. Use \"default\" for serving or \"client-default\" for connecting.")
+    }
+    let .Some(path) = cli_key_path(c.key) else { return cli_error("Invalid key location") }
+    if c.delete_key {
+        if c.key.contains("/") { return cli_error("Delete requires a saved key name") }
+        if (try std.sys.Fs.remove(path)) is .Err(_) { return cli_error("Cannot remove saved key") }
+        return 0
+    }
+    if !c.key.contains("/") {
+        let .Some(dir) = cli_key_dir() else { return cli_error("Cannot determine key directory") }
+        if (try std.sys.Fs.make_dir_all(dir)) is .Err(_) { return cli_error("Cannot create key directory") }
+    }
+    let .Some(saved) = cli_generate(c) else { return cli_error("Cannot generate key") }
+    defer std.text.zeroize(mut saved.Private)
+    defer std.text.zeroize(mut saved.Public.PresharedKey)
+    let text = std.json.encode(saved)
+    defer std.text.zeroize(mut text)
+    if !cli_save(path, text, c.force) { return cli_error("Cannot create private key. Use --force to replace an existing key.") }
+    if c.client { return cli_emit(saved.Public.ServerPublic) }
+    let .Some(id) = cli_decode_key(text, c) else { return cli_error("Cannot read generated key") }
+    defer id.psk.zeroize()
+    defer std.crypto.Wipe.wipe_in_place(mut id.private_key)
+    let node = std.crypto.x25519_public(id.private_key)
+    let disco = std.crypto.x25519_public(disco_private(id.private_key))
+    cli_emit(make_address(node, disco, id.psk, true, id.region_id, []))
+}
+
+fn cli_builtin(c: Cli) -> Option<u8> needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Random } {
+    if !c.hybrid { return .Some(cli_error("Fibrin requires hybrid ML-KEM-768")) }
+    match c.command {
+        "help" => .Some(cli_emit(cli_help())),
+        "version" => .Some(cli_emit("fibrin 0.2.0 (Tailcat 755f7077, hybrid ML-KEM-768)")),
+        "genkey" => .Some(cli_genkey(c)),
+        "parse" => {
+            let .Some(json) = cli_parse(c.address) else { return .Some(cli_error("Invalid Tailcat address")) }
+            .Some(cli_emit(json))
+        },
+        _ => .None,
+    }
+}

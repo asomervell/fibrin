@@ -1,0 +1,93 @@
+namespace fibrin
+
+priv fn pump_route(mut a: Streams, mut b: Streams, src: [u8], server: bool, ms: u64) -> Vec<u64> needs { std.sys.Random } {
+    a.turn(ms)
+    let ids: Vec<u64> = []
+    for packet in a.outgoing() {
+        let .Some(ip) = ip_parse(packet.data) else { assert false
+            return [] }
+        if b.receive(src, ip, server, ms) is .Some(id) { ids.push(id) }
+    }
+    ids
+}
+
+test "proxy pump relays TCP in both directions with a denied neighboring flow" {
+    provide { std.sys.Host } {
+        let a = [1u8; 32]
+        let b = [2u8; 32]
+        let client = Streams.new(a)
+        let server = Streams.new(b)
+        let backend = proxy_listen(parse_forward("127.0.0.1", "0:80") ?? fail ProxyError.Invalid)?
+        defer std.sys.Net.close_quiet(move backend)
+        let target = std.sys.Net.local_port(backend)?
+        let serving = pump_new(parse_serve("80:$target") ?? fail ProxyError.Invalid, [])?
+        defer serving.close()
+        let forward = parse_forward("127.0.0.1", "0:80") ?? fail ProxyError.Invalid
+        let forwarding = pump_new(parse_serve("") ?? fail ProxyError.Invalid, [forward])?
+        defer forwarding.close()
+        let local = forwarding.listeners.view_linear()[0].bound.port()
+        let user = proxy_open(parse_serve("$local") ?? fail ProxyError.Invalid, local, false)?
+        defer user.close()
+        user.write("GET")?
+        user.finish()?
+        let bad = client.dial(b, .Tcp, 99, 0) ?? fail ProxyError.Io
+        for i in 0..100 {
+            user.turn()?
+            forwarding.turn(mut client, [], b, i)?
+            let incoming = pump_route(mut client, mut server, a, true, i)
+            serving.turn(mut server, incoming, [], i)?
+            let _ = pump_route(mut server, mut client, b, false, i)
+        }
+        assert client.failed(bad)
+        proxy_wait(backend, std.sys.Interest.of(.Readable))?
+        let .Some(peer) = proxy_accept(backend)? else { assert false
+            return }
+        defer peer.close()
+        proxy_expect(mut peer, "GET")?
+        proxy_expect(mut peer, [])?
+        peer.write("OK")?
+        peer.finish()?
+        for i in 100..200 {
+            peer.turn()?
+            serving.turn(mut server, [], [], i)?
+            let _ = pump_route(mut server, mut client, b, false, i)
+            forwarding.turn(mut client, [], b, i)?
+            let _ = pump_route(mut client, mut server, a, true, i)
+        }
+        proxy_expect(mut user, "OK")?
+        proxy_expect(mut user, [])?
+    }
+}
+
+test "UDP pump returns datagrams and retires idle flows after two minutes" {
+    provide { std.sys.Host } {
+        let a = [1u8; 32]
+        let b = [2u8; 32]
+        let client = Streams.new(a)
+        let server = Streams.new(b)
+        let backend = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move backend)
+        let target = std.sys.Net.local_port(backend)?
+        let pump = pump_new(parse_serve("53:$target") ?? fail ProxyError.Invalid, [])?
+        defer pump.close()
+        let id = client.dial(b, .Udp, 53, 0) ?? fail ProxyError.Io
+        assert client.send(id, "query")
+        let incoming = pump_route(mut client, mut server, a, true, 0)
+        assert incoming.len() == 1
+        pump.turn(mut server, incoming, [], 0)?
+        proxy_wait(backend, std.sys.Interest.of(.Readable))?
+        let request = std.bytes.Bytes.new()
+        let info = std.sys.Net.recv_from(backend, mut request, 1232)?
+        assert std.crypto.ct_eq(request.view_of(), "query")
+        assert std.sys.Net.send_to(backend, info.addr, "answer")? == 6
+        proxy_wait(pump.flows.view_linear()[0].socket.fd, std.sys.Interest.of(.Readable))?
+        pump.turn(mut server, [], [], 10)?
+        let _ = pump_route(mut server, mut client, b, false, 10)
+        assert client.read(id) == .Some(std.bytes.of_str("answer"))
+        pump.turn(mut server, [], [], 120009)?
+        assert server.ready(incoming[0])
+        pump.turn(mut server, [], [], 120010)?
+        assert server.closed(incoming[0])
+        assert pump.flows.is_empty_linear()
+    }
+}

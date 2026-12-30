@@ -1,0 +1,168 @@
+namespace fibrin
+
+struct PumpListener {
+    fd: std.os.Fd
+    bound: std.sys.SocketAddr
+    port: u16
+}
+
+struct PumpFlow {
+    id: u64
+    socket: Proxy
+    last: u64
+    input_eof: bool = false
+    output_eof: bool = false
+}
+
+struct Pump {
+    plan: ServeSet
+    listeners: Vec<PumpListener>
+    flows: Vec<PumpFlow>
+    rejected: u64 = 0
+}
+
+priv fn PumpListener.close(move l: PumpListener) needs { std.sys.Net } {
+    let PumpListener { fd, .. } = move l
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn PumpFlow.close(move f: PumpFlow) needs { std.sys.Net } {
+    let PumpFlow { socket, .. } = move f
+    socket.close()
+}
+
+fn Pump.close(move p: Pump) needs { std.sys.Net } {
+    let Pump { listeners, flows, .. } = move p
+    listeners.drain_with { move l => l.close() }
+    flows.drain_with { move f => f.close() }
+}
+
+priv fn pump_bind(mapping: Forward) -> PumpListener needs { std.sys.Net } fails { ProxyError } {
+    // An explicit remote IP requires a routed exit node. Never silently
+    // redirect a request for that IP to the server's loopback.
+    if !mapping.target.is_empty() || mapping.port == 0 || mapping.port > 65535 { fail .Invalid }
+    let addr = std.sys.SocketAddr.parse(mapping.listen) catch { _ => fail .Invalid }
+    let fd = proxy_listen(mapping)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    let port = std.sys.Net.local_port(fd) catch { _ => fail .Io }
+    PumpListener { fd, bound: addr.with_port(port), port: mapping.port.to_u16() }
+}
+
+fn pump_new(plan: ServeSet, forwards: Vec<Forward>) -> Pump
+        needs { std.sys.Net, std.sys.Stdio } fails { ProxyError } {
+    let p = Pump { plan: plan.clone(), listeners: Vec.new_linear<PumpListener>(), flows: Vec.new_linear<PumpFlow>() }
+    errdefer p.close()
+    for mapping in forwards {
+        let listener = pump_bind(mapping)?
+        p.listeners.push_linear(move listener)
+    }
+    for listener in p.listeners.view_linear() {
+        std.sys.Stdio.write_out("${listener.bound.text()}\n") catch { _ => fail .Io }
+    }
+    move p
+}
+
+priv fn pump_accept(l: PumpListener, mut flows: Vec<PumpFlow>, mut streams: Streams,
+                    remote: [u8], now: u64) needs { std.sys.Net, std.sys.Random } {
+    for _ in 0..4 {
+        if flows.len_linear() >= 256 { return }
+        let next = try proxy_accept(l.fd)
+        let .Ok(conn) = move next else { return }
+        let .Some(socket) = move conn else { return }
+        let .Some(id) = streams.dial(remote, .Tcp, l.port, now) else {
+            socket.close()
+            return
+        }
+        flows.push_linear(PumpFlow { id, socket, last: now })
+    }
+}
+
+// Reset only the failed stream. Other streams may still be using this peer.
+priv fn pump_abort(mut s: Streams, id: u64) {
+    let .Some(i) = stream_get(s, id) else { return }
+    if s.slots[i].proto == .Tcp && !s.failed(id) && s.outbox.len() < 1024 {
+        let f = s.slots[i].flow
+        let seq = if f.established { tcp_next(f) } else { tcp_plus(f.send_base, 1) }
+        let rst = tcp_frame(f, seq, 20, [])
+        s.outbox.push(Outbound { node: s.node(id), data: rst })
+    }
+    s.remove(id)
+}
+
+priv fn PumpFlow.exchange(mut f: PumpFlow, mut s: Streams, now: u64)
+        -> bool needs { std.sys.Net } fails { ProxyError } {
+    if s.failed(f.id) { return false }
+    let udp = f.socket.udp()
+    let idle = now - std.num.min(now, f.last)
+    if udp && idle >= 120000 { return false }
+    f.socket.turn()?
+    if !f.socket.ready() {
+        if idle >= 15000 { fail .Io }
+        return true
+    }
+    // A slow local peer applies backpressure through the tunnel's TCP
+    // receive window. Wait for pending socket writes before taking more.
+    if !f.output_eof && !f.socket.pending() {
+        if s.read(f.id) is .Some(data) {
+            f.socket.write(data)?
+            f.last = now
+        }
+        if !udp && s.eof(f.id) {
+            f.socket.finish()?
+            f.output_eof = true
+        }
+    }
+    if !f.input_eof && s.writable(f.id) {
+        if f.socket.read()? is .Some(bytes) {
+            f.last = now
+            if !udp && bytes.is_empty() {
+                s.finish(f.id)
+                f.input_eof = true
+            } else if !udp || bytes.len() <= 1232 {
+                if !s.send(f.id, bytes) { fail .Full }
+            }
+        }
+    }
+    !(s.closed(f.id) && !f.socket.pending() && (udp || f.output_eof))
+}
+
+fn Pump.turn(mut p: Pump, mut streams: Streams, incoming: Vec<u64>, remote: [u8], now_ms: u64)
+        needs { std.sys.Net, std.sys.Dns, std.sys.Random } fails { ProxyError } {
+    if !remote.is_empty() && remote.len() != 32 { fail .Invalid }
+    if remote.len() == 32 {
+        for listener in p.listeners.view_linear() {
+            pump_accept(listener, mut p.flows, mut streams, remote, now_ms)
+        }
+    }
+    for id in incoming {
+        if !remote.is_empty() || p.flows.len_linear() >= 256 {
+            pump_abort(mut streams, id)
+            continue
+        }
+        let udp = streams.protocol(id) is .Some(.Udp)
+        let dial = try proxy_open(p.plan, streams.port(id), udp)
+        let .Ok(socket) = move dial else {
+            p.rejected += 1
+            pump_abort(mut streams, id)
+            continue
+        }
+        p.flows.push_linear(PumpFlow { id, socket, last: now_ms })
+    }
+    let keep = Vec.new_linear<PumpFlow>()
+    while !p.flows.is_empty_linear() {
+        let .Some(f) = p.flows.try_pop() else { break }
+        let result = try f.exchange(mut streams, now_ms)
+        if result is .Err(_) {
+            p.rejected += 1
+            pump_abort(mut streams, f.id)
+        }
+        if result is .Ok(true) {
+            keep.push_linear(move f)
+        } else {
+            streams.remove(f.id)
+            f.close()
+        }
+    }
+    let empty = std.mem.replace(mut p.flows, move keep)
+    empty.drain_with { move f => f.close() }
+}

@@ -1,0 +1,131 @@
+namespace fibrin
+
+// Copyright (c) Tailscale Inc & contributors
+// SPDX-License-Identifier: BSD-3-Clause
+// Tailcat 755f7077 PrivateKey and genkey. The Public section also holds
+// the PSK, so treat the entire record as a secret and never print it.
+struct CliIdentity {
+    private_key: [u8; 32]
+    psk: Vec<u8>
+    region_id: i64 = -1
+    regions: Vec<RelayRegion> = []
+}
+
+@derive(std.Json)
+struct CliInfo {
+    ServerPublic: str
+    @std.Json(omit_empty) ServerDiscoPublic: str = ""
+    @std.Json(omit_empty) PresharedKey: str = ""
+    Hybrid: bool = false
+    RegionID: i64 = 0
+    @std.Json(omit_empty) Region: Vec<RelayRegion> = []
+}
+
+@derive(std.Json)
+struct CliSaved {
+    Private: str
+    Public: CliInfo
+}
+
+priv fn cli_key_bytes(text: str, prefix: str) -> Option<Vec<u8>> {
+    if !text.starts_with(prefix) || text.len() != prefix.len() + 64 { return .None }
+    let .Ok(bytes) = try std.enc.hex_decode_vec(text[prefix.len()..]) else { return .None }
+    .Some(bytes)
+}
+
+priv fn cli_random(psk: bool, size: u64) -> Option<CliIdentity> needs { std.sys.Random } {
+    let .Ok(random) = try std.sys.Random.bytes(64) else { return .None }
+    defer random.zeroize()
+    if random.len() != 64 { return .None }
+    let key: [u8; 32] = [0; 32]
+    for i in 0..32 { key[i] = random[i] }
+    // Tailscale's key.NewNode clamps before persisting and deriving disco.
+    key[0] = key[0] & 248
+    key[31] = (key[31] & 127) | 64
+    let extra: Vec<u8> = if psk { random.slice(32, 32 + size) } else { [] }
+    .Some(CliIdentity { private_key: key, psk: extra })
+}
+
+priv fn cli_generate(c: Cli) -> Option<CliSaved> needs { std.sys.Random } {
+    let .Some(id) = cli_random(c.psk, 32) else { return .None }
+    defer std.crypto.Wipe.wipe_in_place(mut id.private_key)
+    defer id.psk.zeroize()
+    let node = std.crypto.x25519_public(id.private_key)
+    let disco = std.crypto.x25519_public(disco_private(id.private_key))
+    let extra = Vec.filled<u8>(32, 0)
+    defer extra.zeroize()
+    for i in 0..id.psk.len() { extra[i] = id.psk[i] }
+    let info = CliInfo {
+        ServerPublic: "nodekey:${std.enc.hex_32(node)}",
+        ServerDiscoPublic: "discokey:${std.enc.hex_32(disco)}",
+        PresharedKey: "psk:${std.enc.hex_str(extra)}",
+        Hybrid: !c.client,
+        RegionID: if c.client { 0 } else { c.region_id }
+    }
+    .Some(CliSaved { Private: "privkey:${std.enc.hex_32(id.private_key)}", Public: info })
+}
+
+priv fn cli_decode_key(data: [u8], c: Cli) -> Option<CliIdentity> {
+    let .Ok(saved) = try std.json.decode_bytes<CliSaved>(data) else { return .None }
+    defer std.text.zeroize(mut saved.Private)
+    defer std.text.zeroize(mut saved.Public.PresharedKey)
+    let .Some(raw) = cli_key_bytes(saved.Private, "privkey:") else { return .None }
+    defer raw.zeroize()
+    if raw == Vec.filled<u8>(32, 0) { return .None }
+    let key: [u8; 32] = [0; 32]
+    for i in 0..32 { key[i] = raw[i] }
+    let node = std.crypto.x25519_public(key)
+    let disco = std.crypto.x25519_public(disco_private(key))
+    if saved.Public.ServerPublic != "nodekey:${std.enc.hex_32(node)}" { return .None }
+    if saved.Public.ServerDiscoPublic != "discokey:${std.enc.hex_32(disco)}" { return .None }
+    let .Some(psk) = cli_key_bytes(saved.Public.PresharedKey, "psk:") else { return .None }
+    defer psk.zeroize()
+    let present = psk != Vec.filled<u8>(32, 0)
+    if !present && c.explicit_psk && c.psk { return .None }
+    let extra: Vec<u8> = if present && c.psk { psk.slice(0, 16) } else { [] }
+    .Some(CliIdentity { private_key: key, psk: extra,
+                        region_id: saved.Public.RegionID, regions: saved.Public.Region })
+}
+
+priv fn cli_key_dir() -> Option<str> needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    if std.os.target() == .MacOs {
+        if !home.starts_with("/") { return .None }
+        return .Some("$home/Library/Application Support/fibrin/keys")
+    }
+    let dir = std.sys.Env.var("XDG_CONFIG_HOME") ?? ""
+    if dir.starts_with("/") { return .Some("$dir/fibrin/keys") }
+    if !home.starts_with("/") { return .None }
+    .Some("$home/.config/fibrin/keys")
+}
+
+priv fn cli_key_path(name: str) -> Option<str> needs { std.sys.Env } {
+    if name.contains("/") { return .Some(name.clone()) }
+    if name.is_empty() || name == "." || name == ".." || name.len() > 240 { return .None }
+    let .Some(dir) = cli_key_dir() else { return .None }
+    .Some("$dir/$name.private.json")
+}
+
+priv fn cli_load_key(path: str, c: Cli) -> Option<CliIdentity> needs { std.sys.Fs } {
+    let .Ok(fd) = try std.sys.Fs.open(path, .ReadNonBlockNoFollow) else { return .None }
+    defer std.sys.Fs.close_quiet(move fd)
+    let .Ok(stat) = try std.sys.Fs.stat_fd(fd) else { return .None }
+    if stat.mode & 63 != 0 { return .None }
+    let .Ok(data) = try std.sys.Fs.read_regular_bounded_fd(fd, 131072) else { return .None }
+    defer data.zeroize()
+    cli_decode_key(data.view_of(), c)
+}
+
+fn cli_identity(c: Cli) -> Option<CliIdentity> needs { std.sys.Env, std.sys.Fs, std.sys.Random } {
+    if c.key == "new" { return cli_random(c.psk, 16) }
+    if !c.key.is_empty() {
+        let .Some(path) = cli_key_path(c.key) else { return .None }
+        return cli_load_key(path, c)
+    }
+    let name = if c.command == "serve" { "default" } else { "client-default" }
+    if cli_key_path(name) is .Some(path) {
+        let .Ok(exists) = try std.sys.Fs.exists(path) else { return .None }
+        if exists { return cli_load_key(path, c) }
+    }
+    cli_random(c.psk, 16)
+}

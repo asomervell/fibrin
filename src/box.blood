@@ -1,0 +1,132 @@
+namespace fibrin
+
+// NaCl crypto_box_curve25519xsalsa20poly1305, as used by DERP and disco.
+// The nonce is 24 bytes supplied separately. Each seal needs a fresh nonce.
+// This module is unaudited. WireGuard data uses its own AEAD.
+
+@inline
+priv fn box_quarter(mut x: [u32; 16], a: u64, b: u64, c: u64, d: u64) {
+    x[b] ^= x[a].wrapping_add(x[d]).rotate_left(7)
+    x[c] ^= x[b].wrapping_add(x[a]).rotate_left(9)
+    x[d] ^= x[c].wrapping_add(x[b]).rotate_left(13)
+    x[a] ^= x[d].wrapping_add(x[c]).rotate_left(18)
+}
+
+priv fn box_permute(mut x: [u32; 16]) {
+    for _ in 0..10 {
+        box_quarter(mut x, 0, 4, 8, 12)
+        box_quarter(mut x, 5, 9, 13, 1)
+        box_quarter(mut x, 10, 14, 2, 6)
+        box_quarter(mut x, 15, 3, 7, 11)
+        box_quarter(mut x, 0, 1, 2, 3)
+        box_quarter(mut x, 5, 6, 7, 4)
+        box_quarter(mut x, 10, 11, 8, 9)
+        box_quarter(mut x, 15, 12, 13, 14)
+    }
+}
+
+priv fn box_state(k: [u8; 32], input: [u8; 16], mut x: [u32; 16]) {
+    x[0] = 0x61707865
+    x[5] = 0x3320646e
+    x[10] = 0x79622d32
+    x[15] = 0x6b206574
+    for i in 0..4 {
+        x[i + 1] = std.bytes.load_u32_le(k, i * 4)
+        x[i + 6] = std.bytes.load_u32_le(input, i * 4)
+        x[i + 11] = std.bytes.load_u32_le(k, 16 + i * 4)
+    }
+}
+
+priv fn box_hsalsa(k: [u8; 32], input: [u8; 16], mut out: [u8; 32]) {
+    let x = [0u32; 16]
+    defer std.mem.volatile_zero_slice(mut x)
+    box_state(k, input, mut x)
+    box_permute(mut x)
+    let words = [0u64, 5, 10, 15, 6, 7, 8, 9]
+    for i in 0..8 { std.bytes.store_u32_le_slice(mut out, i * 4, x[words[i]]) }
+}
+
+priv fn box_subkey(local: [u8; 32], peer: [u8; 32], nonce: [u8], mut key: [u8; 32]) -> bool {
+    if nonce.len() != 24 { return false }
+    let shared = [0u8; 32]
+    defer std.mem.volatile_zero(mut shared)
+    std.crypto.x25519_shared_into(local, peer, mut shared) catch {
+        std.crypto.X25519Error.LowOrderPoint => return false
+    }
+    let precomputed = [0u8; 32]
+    defer std.mem.volatile_zero(mut precomputed)
+    box_hsalsa(shared, [0u8; 16], mut precomputed)
+    let prefix = [0u8; 16]
+    for i in 0..16 { prefix[i] = nonce[i] }
+    box_hsalsa(precomputed, prefix, mut key)
+    true
+}
+
+priv fn box_block(k: [u8; 32], nonce: [u8], counter: u64, mut out: [u8; 64]) {
+    let input = [0u8; 16]
+    for i in 0..8 { input[i] = nonce[16 + i] }
+    std.bytes.store_u64_le_slice(mut input, 8, counter)
+    let state = [0u32; 16]
+    defer std.mem.volatile_zero_slice(mut state)
+    box_state(k, input, mut state)
+    let x = state
+    defer std.mem.volatile_zero_slice(mut x)
+    box_permute(mut x)
+    for i in 0..16 {
+        std.bytes.store_u32_le_slice(mut out, i * 4, x[i].wrapping_add(state[i]))
+    }
+}
+
+// The first half of block zero is solely the Poly1305 one-time key.
+priv fn box_xor(k: [u8; 32], nonce: [u8], mut stream: [u8; 64], data: [u8], mut out: [u8]) {
+    let offset: u64 = 32
+    let counter: u64 = 0
+    for i in 0..data.len() {
+        if offset == 64 {
+            counter += 1
+            box_block(k, nonce, counter, mut stream)
+            offset = 0
+        }
+        out[i] = data[i] ^ stream[offset]
+        offset += 1
+    }
+}
+
+fn box_seal(local_private: [u8; 32], remote_public: [u8; 32], nonce: [u8], plain: [u8]) -> Option<Vec<u8>> {
+    let k = [0u8; 32]
+    defer std.mem.volatile_zero(mut k)
+    if !box_subkey(local_private, remote_public, nonce, mut k) { return .None }
+    let stream = [0u8; 64]
+    defer std.mem.volatile_zero(mut stream)
+    box_block(k, nonce, 0, mut stream)
+    let mac_key = [0u8; 32]
+    defer std.mem.volatile_zero(mut mac_key)
+    for i in 0..32 { mac_key[i] = stream[i] }
+    let out = std.bytes.Bytes.zeroed(16 + plain.len())
+    box_xor(k, nonce, mut stream, plain, mut out.slice_mut(16, 16 + plain.len()))
+    let tag = [0u8; 16]
+    std.crypto.poly1305_mac(mac_key, out.view_range(16, out.len()), mut tag)
+    let _ = std.slice.copy_bytes(mut out.slice_mut(0, 16), tag)
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+fn box_open(local_private: [u8; 32], remote_public: [u8; 32], nonce: [u8], sealed: [u8]) -> Option<Vec<u8>> {
+    if sealed.len() < 16 { return .None }
+    let k = [0u8; 32]
+    defer std.mem.volatile_zero(mut k)
+    if !box_subkey(local_private, remote_public, nonce, mut k) { return .None }
+    let stream = [0u8; 64]
+    defer std.mem.volatile_zero(mut stream)
+    box_block(k, nonce, 0, mut stream)
+    let mac_key = [0u8; 32]
+    defer std.mem.volatile_zero(mut mac_key)
+    for i in 0..32 { mac_key[i] = stream[i] }
+    let expected = [0u8; 16]
+    defer std.mem.volatile_zero(mut expected)
+    std.crypto.poly1305_mac(mac_key, sealed[16..], mut expected)
+    if !std.crypto.ct_eq(expected, sealed[0..16]) { return .None }
+    let n = sealed.len() - 16
+    let out = std.bytes.Bytes.zeroed(n)
+    box_xor(k, nonce, mut stream, sealed[16..], mut out.slice_mut(0, n))
+    .Some(std.bytes.Bytes.into_vec(move out))
+}

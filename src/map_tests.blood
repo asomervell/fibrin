@@ -1,0 +1,76 @@
+namespace fibrin
+
+priv const MAP_FIXTURE: str = r#"{"Regions":{"301":null,"302":{"RegionID":302,"RegionName":"West","RegionCode":"sfo","Nodes":[null,{"Name":"stun","HostName":"stun.test","STUNOnly":true},{"Name":"a","HostName":"derp.test","IPv4":"203.0.113.12","CanPort80":true}]},"303":{"Nodes":[{"HostName":"east.test"}]}}}"#
+
+test "compact addresses resolve exact regions and drop null and STUN-only entries" {
+    let .Some(values) = map_decode(MAP_FIXTURE, 302) else { assert false
+        return }
+    assert values.len() == 1
+    assert values[0].RegionName == "West"
+    assert values[0].Nodes.len() == 1
+    assert values[0].Nodes[0].RegionID == 302
+    assert values[0].Nodes[0].HostName == "derp.test"
+    assert map_decode(MAP_FIXTURE, 301) is .None
+    assert map_decode(MAP_FIXTURE, 401) is .None
+    let .Some(all) = map_decode(MAP_FIXTURE, -1) else { assert false
+        return }
+    assert all.len() == 2
+    assert all[1].RegionID == 303
+}
+
+test "bad relay map entries are unusable" {
+    assert map_decode("{}", 1) is .None
+    assert map_decode(MAP_FIXTURE, 0) is .None
+    assert map_decode(r#"{"Regions":{"3":{"RegionID":4,"Nodes":[{"HostName":"relay.test"}]}}}"#, 3) is .None
+    assert map_decode(r#"{"Regions":{"3":{"Nodes":[{"HostName":"a\r\nb","DERPPort":80}]}}}"#, 3) is .None
+    assert map_decode(r#"{"Regions":{"3":{"Nodes":[{"HostName":"relay.test","DERPPort":65536}]}}}"#, 3) is .None
+    assert map_decode(r#"{"Regions":{"3":{"Nodes":[{"HostName":"relay.test","InsecureForTests":true}]}}}"#, 3) is .None
+    assert map_decode(r#"{"Regions":{"3":{"Nodes":[{"HostName":"relay.test"}]}}}garbage"#, 3) is .None
+}
+
+test "relay fetch sends the Tailcat mode hint and enforces bounds" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/derpmap.json", 200, MAP_FIXTURE)
+        let .Some(values) = map_fetch("", 302, true) else { assert false
+            return }
+        assert values.len() == 1
+        let sent = http.ClientStubCtrl.requests()
+        assert sent[0].url == "https://tailcat.dev/derpmap.json"
+        assert sent[0].timeout.total_ms == 10000
+        assert sent[0].max_response_bytes == 8388608
+        assert (sent[0].headers.get("Tailcat-Mode") ?? "") == "server"
+        http.ClientStubCtrl.on_get("/bad", 404, MAP_FIXTURE)
+        assert map_fetch("https://relay.test/bad", 302, false) is .None
+        assert map_fetch("none", 302, false) is .None
+        assert http.ClientStubCtrl.requests().len() == 2
+    }
+}
+
+test "STUN probe has a Tailcat fingerprint and response must match the transaction" {
+    let tx: [u8; 12] = [0,1,2,3,4,5,6,7,8,9,10,11]
+    let request = map_request(tx)
+    assert std.enc.hex_str(request) == "000100142112a442000102030405060708090a0b802200087461696c6e6f6465802800048aabad90"
+    let reply = std.enc.hex_decode_vec("0101000c2112a442000102030405060708090a0b0020000800010000aabbccdd")?
+    assert map_reply(reply, tx)
+    assert !map_reply(request, tx)
+    tx[0] = 1
+    assert !map_reply(reply, tx)
+}
+
+test "default map fallback is isolated from custom maps and disabled mode" {
+    provide { http.Client.Stub(.empty()) } {
+        let .Some(values) = map_fetch("", 302, false) else { assert false
+            return }
+        assert values[0].Nodes[0].HostName == "tc302a.ipn.dev"
+        assert map_fetch("https://custom.test/map", 302, false) is .None
+        assert map_fetch("none", 302, false) is .None
+    }
+}
+
+test "only explicit IPv4 loopback URLs can select a local test relay" {
+    assert map_local("http://127.0.0.1:1234/derpmap.json")
+    assert !map_local("http://127.0.0.1:1234@example.test/derpmap.json")
+    let body = r#"{"Regions":{"1":{"Nodes":[{"HostName":"T","IPv4":"127.0.0.1","InsecureForTests":true}]}}}"#
+    assert map_decode(body, 1) is .None
+    assert map_parse(body, 1, true)? is .Some(_)
+}

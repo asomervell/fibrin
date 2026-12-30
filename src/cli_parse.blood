@@ -1,0 +1,84 @@
+namespace fibrin
+
+// Copyright (c) Tailscale Inc & contributors
+// SPDX-License-Identifier: BSD-3-Clause
+// Tailcat wire.go at 755f7077, diagnostic JSON field names.
+priv fn cli_relay_field(key: u8) -> str {
+    match key {
+        105 => "RegionID",
+        99 => "RegionCode",
+        109 => "RegionName",
+        78 => "Nodes",
+        110 => "Name",
+        104 => "HostName",
+        116 => "CertName",
+        52 => "IPv4",
+        54 => "IPv6",
+        115 => "STUNPort",
+        100 => "DERPPort",
+        120 => "InsecureForTests",
+        _ => "",
+    }
+}
+
+// Only called after validating the nested CBOR with unpack_regions. Walking
+// the wire fields avoids printing synthesized region IDs and relay names.
+priv fn cli_relay_array(data: [u8], head: WireHead, nodes: bool) -> Option<(str, u64)> {
+    if head.kind != 4 || head.value > data.len() - head.next { return .None }
+    let pos = head.next
+    let entries: Vec<str> = []
+    for i in 0..head.value {
+        let .Some(map) = wire_head(data, pos) else { return .None }
+        if map.kind != 5 || map.value > 9 { return .None }
+        pos = map.next
+        let seen: Set<u8> = Set.new()
+        let fields: Vec<str> = []
+        for j in 0..map.value {
+            let .Some((key, h)) = field_head(data, pos, mut seen) else { return .None }
+            let name = cli_relay_field(key)
+            if name.is_empty() { return .None }
+            pos = h.next
+            let value = ""
+            if key == 78 && !nodes {
+                let .Some((json, end)) = cli_relay_array(data, h, true) else { return .None }
+                pos = end
+                if h.value != 0 { value = json }
+            } else if h.kind == 3 {
+                let .Some(text) = field_text(data, h) else { return .None }
+                pos += h.value
+                if !text.is_empty() { value = std.json.encode(text) }
+            } else if h.kind == 7 {
+                if h.value == 21 { value = "true" }
+            } else {
+                let .Some(v) = number(h) else { return .None }
+                if v != 0 { value = "$v" }
+            }
+            if !value.is_empty() { fields.push("\"$name\":$value") }
+        }
+        let body = std.text.join(fields, ",")
+        entries.push("{$body}")
+    }
+    let items = std.text.join(entries, ",")
+    .Some(("[$items]", pos))
+}
+
+priv fn cli_parse(text: str) -> Option<str> {
+    let .Some(value) = read_address(text) else { return .None }
+    let fields: Vec<str> = ["\"ServerPublic\":\"nodekey:${std.enc.hex_str(value.node)}\""]
+    if !value.disco.is_empty() { fields.push("\"ServerDiscoPublic\":\"discokey:${std.enc.hex_str(value.disco)}\"") }
+    if !value.psk.is_empty() { fields.push("\"PresharedKey\":\"psk:${std.enc.hex_str(value.psk)}\"") }
+    if value.hybrid { fields.push("\"Hybrid\":true") }
+    if !value.regions.is_empty() {
+        if unpack_regions(value.regions) is .None { return .None }
+        let .Some(head) = wire_head(value.regions, 0) else { return .None }
+        let .Some((json, end)) = cli_relay_array(value.regions, head, false) else { return .None }
+        if end != value.regions.len() { return .None }
+        if head.value != 0 { fields.push("\"Region\":$json") }
+    }
+    if value.r#region != 0 {
+        let id = value.r#region
+        fields.push("\"RegionID\":$id")
+    }
+    let body = std.text.join(fields, ",")
+    .Some("{$body}")
+}

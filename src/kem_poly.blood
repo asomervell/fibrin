@@ -1,0 +1,177 @@
+namespace fibrin
+
+// ML-KEM-768 arithmetic and sampling from NIST FIPS 203, sections 4–5.
+// https://doi.org/10.6028/NIST.FIPS.203
+priv const KEM_Q: u32 = 3329
+
+// 17^BitRev7(i) mod 3329, FIPS 203 Appendix A.
+priv const KEM_ZETA: [u32; 128] = [
+    1, 1729, 2580, 3289, 2642, 630, 1897, 848,
+    1062, 1919, 193, 797, 2786, 3260, 569, 1746,
+    296, 2447, 1339, 1476, 3046, 56, 2240, 1333,
+    1426, 2094, 535, 2882, 2393, 2879, 1974, 821,
+    289, 331, 3253, 1756, 1197, 2304, 2277, 2055,
+    650, 1977, 2513, 632, 2865, 33, 1320, 1915,
+    2319, 1435, 807, 452, 1438, 2868, 1534, 2402,
+    2647, 2617, 1481, 648, 2474, 3110, 1227, 910,
+    17, 2761, 583, 2649, 1637, 723, 2288, 1100,
+    1409, 2662, 3281, 233, 756, 2156, 3015, 3050,
+    1703, 1651, 2789, 1789, 1847, 952, 1461, 2687,
+    939, 2308, 2437, 2388, 733, 2337, 268, 641,
+    1584, 2298, 2037, 3220, 375, 2549, 2090, 1645,
+    1063, 319, 2773, 757, 2099, 561, 2466, 2594,
+    2804, 1092, 403, 1026, 1143, 2150, 2775, 886,
+    1722, 1212, 1874, 1029, 2110, 2935, 885, 2154,
+]
+
+// floor(2^32 / q) underestimates the quotient by at most one.
+// Keep the correction arithmetic independent of coefficient values.
+@inline(always)
+priv fn kem_quotient(x: u32) -> u32 {
+    let t = ((x.to_u64() * 1290167) >> 32).to_u32()
+    let r = x - t * KEM_Q
+    t + (1 ^ (r.wrapping_sub(KEM_Q) >> 31))
+}
+
+@inline(always)
+priv fn kem_reduce(x: u32) -> u32 {
+    x - kem_quotient(x) * KEM_Q
+}
+
+priv fn kem_ntt(mut a: [u32; 256]) {
+    let k: u64 = 1
+    let half: u64 = 128
+    while half >= 2 {
+        let start: u64 = 0
+        while start < 256 {
+            let z = KEM_ZETA[k]
+            k += 1
+            for i in start..(start + half) {
+                let t = kem_reduce(z * a[i + half])
+                let x = a[i]
+                a[i + half] = kem_reduce(x + KEM_Q - t)
+                a[i] = kem_reduce(x + t)
+            }
+            start += half * 2
+        }
+        half /= 2
+    }
+}
+
+priv fn kem_inverse(mut a: [u32; 256]) {
+    let k: u64 = 127
+    let half: u64 = 2
+    while half <= 128 {
+        let start: u64 = 0
+        while start < 256 {
+            let z = KEM_ZETA[k]
+            k -= 1
+            for i in start..(start + half) {
+                let x = a[i]
+                let y = a[i + half]
+                a[i] = kem_reduce(x + y)
+                a[i + half] = kem_reduce(z * (y + KEM_Q - x))
+            }
+            start += half * 2
+        }
+        half *= 2
+    }
+    for i in 0..256 { a[i] = kem_reduce(a[i] * 3303) }
+}
+
+// Accumulate a product in the NTT domain (Algorithms 11 and 12).
+priv fn kem_product(mut sum: [u32; 256], a: [u32; 256], b: [u32; 256]) {
+    for i in 0..128 {
+        let j = 2 * i
+        let z = KEM_ZETA[64 + i / 2]
+        let gamma = if i % 2 == 0 { z } else { KEM_Q - z }
+        let t = kem_reduce(a[j + 1] * b[j + 1])
+        sum[j] = kem_reduce(sum[j] + a[j] * b[j] + gamma * t)
+        sum[j + 1] = kem_reduce(sum[j + 1] + a[j] * b[j + 1] + a[j + 1] * b[j])
+    }
+}
+
+// SampleNTT over the public matrix seed. XOF state continues across blocks.
+priv fn kem_matrix(rho: [u8], row: u64, col: u64) -> [u32; 256] {
+    let xof = std.crypto.Shake128.new()
+    xof.update(rho)
+    let index: [u8; 2] = [col.to_u8(), row.to_u8()]
+    xof.update(index)
+    let out: [u32; 256] = [0; 256]
+    let block: [u8; 168] = [0; 168]
+    let count: u64 = 0
+    while count < 256 {
+        xof.squeeze(mut block)
+        for i in 0..56 {
+            let j = i * 3
+            let a = block[j].to_u32() | ((block[j+1].to_u32() & 15) << 8)
+            let b = (block[j+1].to_u32() >> 4) | (block[j+2].to_u32() << 4)
+            if a < KEM_Q { out[count] = a
+                count += 1 }
+            if count == 256 { break }
+            if b < KEM_Q { out[count] = b
+                count += 1 }
+            if count == 256 { break }
+        }
+    }
+    xof.wipe()
+    out
+}
+
+// SamplePolyCBD with eta=2 for each ML-KEM-768 noise distribution.
+priv fn kem_noise(seed: [u8], nonce: u64) -> [u32; 256] {
+    let xof = std.crypto.Shake256.new()
+    xof.update(seed)
+    let index: [u8; 1] = [nonce.to_u8()]
+    xof.update(index)
+    let raw: [u8; 128] = [0; 128]
+    xof.finish_into_wipe(mut raw)
+    let out: [u32; 256] = [0; 256]
+    for i in 0..256 {
+        let v = raw[i / 2].to_u32() >> (4 * (i % 2).to_u32())
+        let a = (v & 1) + ((v >> 1) & 1)
+        let b = ((v >> 2) & 1) + ((v >> 3) & 1)
+        out[i] = kem_reduce(KEM_Q + a - b)
+    }
+    std.mem.volatile_zero(mut raw)
+    out
+}
+
+// ByteEncode and ByteDecode with Compress/Decompress for widths 1, 4, 10.
+priv fn kem_pack(mut out: Vec<u8>, poly: [u32; 256], width: u32) {
+    let acc: u32 = 0
+    let used: u32 = 0
+    for i in 0..256 {
+        let v = poly[i]
+        if width != 12 {
+            v = kem_quotient((v << width) + 1664) & ((1u32 << width) - 1)
+        }
+        acc |= v << used
+        used += width
+        while used >= 8 {
+            out.push((acc & 255).to_u8())
+            acc >>= 8
+            used -= 8
+        }
+    }
+}
+
+priv fn kem_unpack(data: [u8], width: u32) -> [u32; 256] {
+    let acc: u32 = 0
+    let used: u32 = 0
+    let pos: u64 = 0
+    let out: [u32; 256] = [0; 256]
+    for i in 0..256 {
+        while used < width {
+            acc |= data[pos].to_u32() << used
+            used += 8
+            pos += 1
+        }
+        let v = acc & ((1u32 << width) - 1)
+        if width != 12 { v = (v * KEM_Q + (1u32 << (width - 1))) >> width }
+        out[i] = v
+        acc >>= width
+        used -= width
+    }
+    out
+}

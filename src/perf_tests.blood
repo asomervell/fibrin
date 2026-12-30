@@ -1,0 +1,86 @@
+namespace fibrin
+test "Tailcat perf validates wire parameters and command options" {
+    let .Some(c) = perf_args(["--udp","--reverse","--parallel=2","--bitrate=4M","--time=1s","--interval=500ms"]) else { assert false
+        return }
+    assert c.params.proto == "udp" && c.params.dir == "down" && c.params.streams == 2
+    assert c.params.bitrate == 4000000 && c.params.duration == 1000000000
+    assert perf_args(["--bidir","--reverse"]) is .None
+    assert perf_args(["--time=0s"]) is .None
+    assert perf_args(["--parallel=129"]) is .None
+    assert perf_args(["--udp","--length=1280"]) is .None
+    assert perf_args(["--bytes=-1"]) is .None
+}
+
+test "Tailcat message uses a newline and accepts an omitted stream index" {
+    let q = std.json.decode<PerfMessage>("{\"type\":\"stream\",\"id\":\"1234567812345678\"}")?
+    assert q.r#type == "stream" && q.stream == 0
+    assert perf_line(q).ends_with("\n")
+}
+
+priv fn perf_packets(mut sender: Streams, mut receiver: Streams, node: Vec<u8>, now: u64) -> Vec<u64>
+        needs { std.sys.Random } {
+    sender.turn(now)
+    let ids: Vec<u64> = []
+    for out in sender.outgoing() {
+        let .Some(p) = ip_parse(out.data) else { continue }
+        if receiver.receive(node, p, true, now) is .Some(id) { ids.push(id) }
+    }
+    ids
+}
+
+priv fn perf_pair(udp: bool) -> bool needs { std.sys.Random } fails { Error } {
+    let a = Vec.filled<u8>(32, 1)
+    let b = Vec.filled<u8>(32, 2)
+    let s = Streams.new(a)
+    let peer = Streams.new(b)
+    let state = PerfServer {}
+    let params = PerfParams { proto: if udp { "udp" } else { "tcp" }, dir: "both",
+                              bytes: 8192, streams: 1, length: 1024 }
+    let .Some(ctrl) = s.dial(b, .Tcp, perf_port(), 1) else { return false }
+    let r = perf_begin(ctrl, params, false, 1)
+    perf_msg(mut s, ctrl, PerfMessage { r#type: "hello", params: .Some(params) })?
+    for now in 2..1000 {
+        let ids = perf_packets(mut s, mut peer, a, now)
+        perf_server(mut peer, ids, mut state, now)
+        let _ = perf_packets(mut peer, mut s, b, now)
+        if r.started > 0 {
+            if perf_step(mut s, mut r, now)? {
+                let .Some(rx) = r.their_rx else { return false }
+                let .Some(tx) = r.their_tx else { return false }
+                return rx.bytes == 8192 && tx.bytes == 8192 && r.got.bytes == 8192
+            }
+        } else if perf_next(mut s, ctrl, mut r.input)? is .Some(m) {
+            if m.r#type == "ready" { r.started = now
+                continue }
+            if m.r#type != "ok" { return false }
+            let .Ok(key) = try std.enc.hex_decode_vec(m.id) else { return false }
+            r.key = key
+            let proto: Protocol = if udp { .Udp } else { .Tcp }
+            let .Some(id) = s.dial(b, proto, perf_port(), now) else { return false }
+            r.flows[0].id = id
+            if udp {
+                if !s.send(id, perf_udp(r.key, 0, 1, 0, now)) { return false }
+            } else {
+                perf_msg(mut s, id, PerfMessage { r#type: "stream", id: m.id })?
+            }
+        }
+    }
+    false
+}
+
+test "Tailcat perf bidirectional TCP streams reconcile reports" {
+    provide { std.sys.Host } { assert perf_pair(false)? }
+}
+
+test "Tailcat perf bidirectional UDP streams reconcile reports" {
+    provide { std.sys.Host } { assert perf_pair(true)? }
+}
+
+test "perf jitter measures variation and cancels clock offset" {
+    let f = PerfFlow {}
+    perf_jitter(mut f, 1000000000, 100)
+    perf_jitter(mut f, 1010000000, 110)
+    assert f.jitter == 0.0
+    perf_jitter(mut f, 1020000000, 136)
+    assert f.jitter == 1000000.0
+}

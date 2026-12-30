@@ -1,0 +1,78 @@
+namespace fibrin
+
+test "STUN tailnode binding request and local reply roundtrip" {
+    let id: Vec<u8> = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+    let request = stun_request(id)
+    let prefix: Vec<u8> = [0, 1, 0, 20, 33, 18, 164, 66, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 128, 34, 0, 8, 116, 97, 105, 108, 110, 111, 100, 101, 128, 40, 0, 4]
+    assert request.len() == 40
+    for i in 0..prefix.len() { assert request[i] == prefix[i] }
+    let peer = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(3405803785), 54321)
+    let reply = stun_reply(request, peer) ?? []
+    assert reply.len() == 32
+    assert stun_response(reply, id) == .Some(peer)
+    let wrong: Vec<u8> = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12]
+    assert stun_response(reply, wrong) == .None
+    let short: Vec<u8> = [1, 2, 3]
+    assert stun_request(short).is_empty()
+    assert stun_response(reply, short) == .None
+    assert stun_reply(short, peer) == .None
+    let truncated: Vec<u8> = []
+    for byte in reply {
+        assert stun_response(truncated, id) == .None
+        truncated.push(byte)
+    }
+    let corrupt: Vec<u8> = []
+    for i in 0..39 { corrupt.push(request[i]) }
+    corrupt.push(request[39] ^ 1)
+    assert stun_reply(corrupt, peer) == .None
+}
+
+test "STUN RFC 5769 section 2.2 IPv4 response" {
+    let id: Vec<u8> = [183, 231, 167, 1, 188, 52, 214, 134, 250, 135, 223, 174]
+    let packet: Vec<u8> = [
+        1, 1, 0, 60, 33, 18, 164, 66,
+        183, 231, 167, 1, 188, 52, 214, 134, 250, 135, 223, 174,
+        128, 34, 0, 11, 116, 101, 115, 116, 32, 118, 101, 99, 116, 111, 114, 32,
+        0, 32, 0, 8, 0, 1, 161, 71, 225, 18, 166, 67,
+        0, 8, 0, 20, 43, 145, 245, 153, 253, 158, 144, 195, 140, 116,
+        137, 249, 42, 249, 186, 83, 240, 107, 231, 215,
+        128, 40, 0, 4, 192, 125, 76, 150
+    ]
+    let digits: Vec<u8> = [49, 50, 51, 52, 53, 54, 55, 56, 57]
+    assert stun_fingerprint(digits, 9) == (3421780262 ^ 1398035790)
+    assert stun_header_valid(packet, 257)
+    assert stun_attributes_valid(packet)
+    let expected = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(3221225985), 32853)
+    assert stun_response(packet, id) == .Some(expected)
+}
+
+test "STUN padded attributes and mapped fallback prefer XOR when available" {
+    let id: Vec<u8> = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+    let packet: Vec<u8> = [1, 1, 0, 20, 33, 18, 164, 66, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 128, 34, 0, 1, 65, 32, 32, 32, 0, 1, 0, 8, 0, 1, 31, 144, 192, 0, 2, 1]
+    let ip = std.sys.Ipv4Addr.from_bits(3221225985)
+    assert stun_response(packet, id) == .Some(std.sys.SocketAddr.v4(ip, 8080))
+    let both: Vec<u8> = [1, 1, 0, 32]
+    for i in 4..packet.len() { both.push(packet[i]) }
+    let attr: Vec<u8> = [0, 32, 0, 8, 0, 1, 161, 71, 225, 18, 166, 67]
+    for byte in attr { both.push(byte) }
+    assert stun_response(both, id) == .Some(std.sys.SocketAddr.v4(ip, 32853))
+}
+
+test "STUN rejects bad cookie, attribute length, family and zero port" {
+    let id: Vec<u8> = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+    let header: Vec<u8> = [1, 1, 0, 12, 33, 18, 164, 66, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+    let bad_cookie: Vec<u8> = [1, 1, 0, 12, 33, 18, 164, 67, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 0, 1, 0, 8, 0, 1, 31, 144, 192, 0, 2, 1]
+    assert stun_response(bad_cookie, id) == .None
+    let invalid: Vec<Vec<u8>> = [
+        [0, 1, 0, 9, 0, 1, 31, 144, 192, 0, 2, 1],
+        [0, 1, 0, 8, 0, 2, 31, 144, 192, 0, 2, 1],
+        [0, 1, 0, 8, 0, 1, 0, 0, 192, 0, 2, 1],
+        [0, 1, 0, 8, 0, 1, 31, 144, 0, 0, 0, 0]
+    ]
+    for attr in invalid {
+        let packet: Vec<u8> = []
+        for byte in header { packet.push(byte) }
+        for byte in attr { packet.push(byte) }
+        assert stun_response(packet, id) == .None
+    }
+}

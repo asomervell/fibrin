@@ -1,0 +1,164 @@
+namespace fibrin
+
+// ML-KEM-768, NIST FIPS 203 sections 5–7. https://doi.org/10.6028/NIST.FIPS.203
+// Experimental. This implementation and Blood std.crypto are unaudited.
+// Callers supply fresh independent cryptographic randomness on every call.
+// Keep private keys and shared secrets out of logs and clear them after use.
+struct KemPair {
+    public_key: Vec<u8>
+    private_key: Vec<u8>
+}
+
+struct KemEncapsulation {
+    ciphertext: Vec<u8>
+    secret: Vec<u8>
+}
+
+priv fn kem_expand(a: [u8], b: [u8]) -> [u8; 64] {
+    let g = std.crypto.Sha3_512.new()
+    g.update(a)
+    g.update(b)
+    g.finish()
+}
+
+// The 12-bit encoding of a key must contain reduced coefficients.
+priv fn kem_canonical(encoded: [u8]) -> bool {
+    let invalid: u32 = 0
+    for i in 0..384 {
+        let j = 3 * i
+        let a = encoded[j].to_u32() | ((encoded[j+1].to_u32() & 15) << 8)
+        let b = (encoded[j+1].to_u32() >> 4) | (encoded[j+2].to_u32() << 4)
+        invalid |= 3328u32.wrapping_sub(a) | 3328u32.wrapping_sub(b)
+    }
+    (invalid >> 31) == 0
+}
+
+priv fn kem_secrets(seed: [u8]) -> [[u32; 256]; 3] {
+    let v: [[u32; 256]; 3] = [[0; 256]; 3]
+    for i in 0..3 {
+        v[i] = kem_noise(seed, i)
+        kem_ntt(mut v[i])
+    }
+    v
+}
+
+// ML-KEM.KeyGen_internal. Seed is d || z, each 32 uniformly random bytes.
+// Return the standard 1184-byte ek and full 2400-byte dk.
+fn kem_generate(seed: [u8]) -> Option<KemPair> {
+    if seed.len() != 64 { return .None }
+    let domain: [u8; 1] = [3]
+    let expanded = kem_expand(seed[0..32], domain)
+    defer std.mem.volatile_zero(mut expanded)
+    let s = kem_secrets(expanded[32..64])
+    defer kem_clear(mut s)
+    let ek: Vec<u8> = Vec.with_capacity(1184)
+    let dk: Vec<u8> = Vec.with_capacity(2400)
+    for i in 0..3 {
+        let t = kem_noise(expanded[32..64], i + 3)
+        kem_ntt(mut t)
+        for j in 0..3 {
+            let a = kem_matrix(expanded[0..32], i, j)
+            kem_product(mut t, a, s[j])
+        }
+        kem_pack(mut ek, t, 12)
+        kem_pack(mut dk, s[i], 12)
+        std.mem.volatile_zero_slice(mut t)
+    }
+    ek.push_bytes(expanded[0..32])
+    dk.push_bytes(ek)
+    dk.push_bytes(std.crypto.sha3_256(ek))
+    dk.push_bytes(seed[32..64])
+    .Some(KemPair { public_key: ek, private_key: dk })
+}
+
+priv fn kem_encrypt(ek: [u8], m: [u8], r: [u8]) -> Vec<u8> {
+    let y = kem_secrets(r)
+    defer kem_clear(mut y)
+    let ciphertext: Vec<u8> = Vec.with_capacity(1088)
+    let v: [u32; 256] = [0; 256]
+    defer std.mem.volatile_zero_slice(mut v)
+    for i in 0..3 {
+        let u: [u32; 256] = [0; 256]
+        for j in 0..3 {
+            let a = kem_matrix(ek[1152..1184], j, i)
+            kem_product(mut u, a, y[j])
+        }
+        kem_inverse(mut u)
+        let e = kem_noise(r, i + 3)
+        for j in 0..256 { u[j] = kem_reduce(u[j] + e[j]) }
+        kem_pack(mut ciphertext, u, 10)
+        std.mem.volatile_zero_slice(mut u)
+        std.mem.volatile_zero_slice(mut e)
+        let t = kem_unpack(ek[(384 * i)..(384 * (i + 1))], 12)
+        kem_product(mut v, t, y[i])
+    }
+    kem_inverse(mut v)
+    let error_term = kem_noise(r, 6)
+    let message = kem_unpack(m, 1)
+    for j in 0..256 { v[j] = kem_reduce(v[j] + error_term[j] + message[j]) }
+    std.mem.volatile_zero_slice(mut error_term)
+    std.mem.volatile_zero_slice(mut message)
+    kem_pack(mut ciphertext, v, 4)
+    ciphertext
+}
+
+priv fn kem_decrypt(dk: [u8], c: [u8]) -> Vec<u8> {
+    let dot: [u32; 256] = [0; 256]
+    defer std.mem.volatile_zero_slice(mut dot)
+    for i in 0..3 {
+        let s = kem_unpack(dk[(384 * i)..(384 * (i + 1))], 12)
+        let u = kem_unpack(c[(320 * i)..(320 * (i + 1))], 10)
+        kem_ntt(mut u)
+        kem_product(mut dot, s, u)
+        std.mem.volatile_zero_slice(mut s)
+    }
+    kem_inverse(mut dot)
+    let v = kem_unpack(c[960..1088], 4)
+    for j in 0..256 { v[j] = kem_reduce(v[j] + 3329 - dot[j]) }
+    let message: Vec<u8> = Vec.with_capacity(32)
+    kem_pack(mut message, v, 1)
+    std.mem.volatile_zero_slice(mut v)
+    message
+}
+
+// ML-KEM.Encaps_internal. Coins are the uniform 32-byte message m.
+fn kem_encapsulate(public_key: [u8], coins: [u8]) -> Option<KemEncapsulation> {
+    if public_key.len() != 1184 || coins.len() != 32 { return .None }
+    if !kem_canonical(public_key) { return .None }
+    let expanded = kem_expand(coins, std.crypto.sha3_256(public_key))
+    defer std.mem.volatile_zero(mut expanded)
+    let ciphertext = kem_encrypt(public_key, coins, expanded[32..64])
+    .Some(KemEncapsulation {
+        ciphertext: ciphertext,
+        secret: std.slice.to_vec(expanded[0..32]),
+    })
+}
+
+// ML-KEM.Decaps_internal. Always return a secret for a well-sized ciphertext
+// and valid key, selecting J(z || c) on failed ciphertext verification.
+fn kem_decapsulate(private_key: [u8], ciphertext: [u8]) -> Option<Vec<u8>> {
+    if private_key.len() != 2400 || ciphertext.len() != 1088 { return .None }
+    let digest = std.crypto.sha3_256(private_key[1152..2336])
+    if !std.crypto.ct_eq_fixed(digest, private_key[2336..2368]) { return .None }
+    if !kem_canonical(private_key) || !kem_canonical(private_key[1152..2336]) { return .None }
+    let m = kem_decrypt(private_key, ciphertext)
+    defer m.zeroize()
+    let expanded = kem_expand(m, digest)
+    defer std.mem.volatile_zero(mut expanded)
+    let check = kem_encrypt(private_key[1152..2336], m, expanded[32..64])
+    defer check.zeroize()
+    let j = std.crypto.Shake256.new()
+    j.update(private_key[2368..2400])
+    j.update(ciphertext)
+    let result: Vec<u8> = Vec.filled(32, 0)
+    j.finish_into_wipe(mut result.slice_mut(0, 32))
+    let diff: u64 = 0
+    for i in 0..1088 { diff |= (check[i] ^ ciphertext[i]).to_u64() }
+    let accept = std.crypto.ct_is_zero_u64(diff).to_u8()
+    std.crypto.ct_copy_if(accept, mut result.slice_mut(0, 32), expanded[0..32])
+    .Some(result)
+}
+
+priv fn kem_clear(mut v: [[u32; 256]; 3]) {
+    for i in 0..3 { std.mem.volatile_zero_slice(mut v[i]) }
+}

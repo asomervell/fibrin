@@ -1,0 +1,85 @@
+namespace fibrin
+
+test "WireGuard HMAC BLAKE2s expands all three outputs" {
+    let key: [u8; 32] = [0; 32]
+    for i in 0..32 { key[i] = i.to_u8() }
+    let kdf = wg_kdf(key, "test")
+    assert std.enc.hex_str(kdf.first) == "c56f3cbc76b86a68d45ff059ffdd6cce3cbd111b06d3cdb892b9ab900fd1ffa2"
+    assert std.enc.hex_str(kdf.second) == "6ea62051ec28802d7b439ddaca880fac38d60c258543c545e52d949f400a476b"
+    assert std.enc.hex_str(kdf.third) == "cea4e96d70455284c123209c10ef7254ae737c6a98d54d942e262fe3ad00878e"
+}
+
+test "transport authenticates before recording counters and accepts late packets once" {
+    let chain: [u8; 32] = [42; 32]
+    let a = wg_session(chain, 21, 22, true)
+    let b = wg_session(chain, 22, 21, false)
+    let .Some(first) = wg_seal(mut a, "payload") else { assert false
+        return }
+    let .Some(second) = wg_seal(mut a, []) else { assert false
+        return }
+    assert first.len() == 48
+    assert second.len() == 32
+    let altered = first.clone()
+    altered[16] = altered[16] ^ 1
+    assert wg_open(mut b, altered) is .None
+    assert wg_open(mut b, second) is .Some(_)
+    let .Some(plain) = wg_open(mut b, first) else { assert false
+        return }
+    assert plain.len() == 16
+    assert std.crypto.ct_eq(plain[0..7], "payload")
+    assert wg_open(mut b, first) is .None
+    assert wg_open(mut b, second) is .None
+    assert wg_open(mut a, second) is .None
+    assert wg_open(mut b, []) is .None
+    assert wg_open(mut b, second[0..31]) is .None
+    assert wg_mark(mut b, 9000)
+    assert !wg_mark(mut b, 1)
+    assert wg_mark(mut b, 872)
+    assert !wg_mark(mut b, 872)
+    a.send_count = std.u64.MAX - 8192
+    assert wg_seal(mut a, []) is .None
+}
+
+// Fixed vectors computed independently with OpenSSL 3.6.4 ML-KEM-768,
+// Python cryptography 48.0.1 X25519 and ChaCha20-Poly1305, hashlib and hmac.
+test "hybrid handshakes authenticate both directions with a compact PSK" {
+    let a: [u8; 32] = [10; 32]
+    let b: [u8; 32] = [20; 32]
+    let ae: [u8; 96] = [30; 96]
+    let be: [u8; 64] = [40; 64]
+    let psk: [u8; 16] = [50; 16]
+    let stamp: [u8; 12] = [60; 12]
+    let ap = std.crypto.x25519_public(a)
+    let bp = std.crypto.x25519_public(b)
+    let .Some(start) = wg_initiate(a, bp, psk, 11, stamp, ae) else { assert false
+        return }
+    assert start.packet.len() == 1348
+    assert std.enc.hex_str(std.crypto.blake2s_256(start.packet)) == "90b7f5182d7ab65310b2536731ebc30cab1417261eedcd9e49a412c4fcf572ae"
+    assert wg_respond(b, bp, psk, 22, start.packet, be) is .None
+    assert wg_respond(b, ap, psk, 22, start.packet[0..148], be) is .None
+    let .Some(answer) = wg_respond(b, ap, psk, 22, start.packet, be) else { assert false
+        return }
+    assert answer.packet.len() == 1196
+    assert std.enc.hex_str(std.crypto.blake2s_256(answer.packet)) == "55372271eaf5e50e1a82c1989be0d8cc20e7ee76c52dce8c914cd42b854deee9"
+    assert std.crypto.ct_eq(answer.stamp, stamp)
+    let .Some(initiator) = wg_finish(start, answer.packet) else { assert false
+        return }
+    let .Some(x) = wg_seal(mut initiator, "hello") else { assert false
+        return }
+    let .Some(y) = wg_seal(mut answer.session, "world") else { assert false
+        return }
+    assert std.enc.hex_str(x) == "04000000160000000000000000000000af2e064a40f0a891a0106be31004f3a1c6e6329745255fa33f2342db8366c324"
+    assert std.enc.hex_str(y) == "040000000b00000000000000000000007e587d3929863f9354e6a52c701a1ac6518e63a146be46249a61df4e5293438f"
+    assert wg_open(mut initiator, y) is .Some(_)
+    assert wg_open(mut answer.session, x) is .Some(_)
+    let .Some(bad) = wg_respond(b, ap, [], 22, start.packet, be) else { assert false
+        return }
+    assert wg_finish(start, bad.packet) is .None
+    let changed = answer.packet.clone()
+    changed[88] = changed[88] ^ 1
+    assert wg_finish(start, changed) is .None
+    assert wg_finish(start, answer.packet[0..92]) is .None
+    start.wipe()
+    answer.session.wipe()
+    initiator.wipe()
+}
