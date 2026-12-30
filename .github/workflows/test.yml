@@ -10,29 +10,50 @@ permissions:
 
 jobs:
   test:
-    if: github.event.repository.private == false
-    runs-on: macos-15
-    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            target: macos-arm64
+            sha256: 67037f4b13d6e8eacfd9f320dac2a02f9f6fe393263bed06d02ba281db2d9ee1
+          - runner: ubuntu-24.04
+            target: linux-x86_64
+            sha256: 6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b
+          - runner: ubuntu-24.04-arm
+            target: linux-arm64
+            sha256: 657610f36a2c0b04148a651f2f1308f58ef304e11f2991a4b7e0ad2207db1bce
+          - runner: windows-2025
+            target: windows-x86_64
+            sha256: 096ab95093b94792736121437f43f5eed7a240d14030196c126db79dd1f6aa0b
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
     env:
       BLOOD_TOOLCHAIN: local
+      BLOOD_CPU: generic
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - name: Verify and unpack Blood 0.0.25
+      - name: Build with verified Blood 0.0.28
         shell: bash
+        run: python3 scripts/ci-build.py "${{ matrix.target }}" "${{ matrix.sha256 }}"
+      - name: Exercise the native executable
+        shell: bash
+        run: python3 -E tests/portable.py "build/fibrin${{ runner.os == 'Windows' && '.exe' || '' }}"
+      - name: Run native tests
+        if: runner.os == 'Linux'
+        run: '"$BLOOD" --frozen test --engine native'
+      - name: Run full integration suite and check manual
+        if: runner.os == 'macOS'
         run: |
-          set -euo pipefail
-          test "$(uname -m)" = arm64
-          mkdir "$RUNNER_TEMP/blood"
-          cd "$RUNNER_TEMP/blood"
-          curl -fsSL --retry 3 -o blood.tar.gz https://github.com/anomalyco/blood/releases/download/v0.0.25/blood-0.0.25-macos-arm64.tar.gz
-          echo 'd480f13c805a11a829297fd5dcc9cb0cef71fbcbbacae87725dd3edaabdbe566  blood.tar.gz' | shasum -a 256 -c -
-          tar -xzf blood.tar.gz
-          echo "BLOOD=$PWD/blood" >> "$GITHUB_ENV"
-      - name: Check, lint and run native and loopback tests
-        run: scripts/check
-      - name: Check the lockfile and generated manual
-        run: |
+          scripts/check
           scripts/embed-readme
           git diff --exit-code -- package.lock src/cli_regions_readme.blood
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: github.event_name != 'pull_request'
+        with:
+          name: fibrin-${{ matrix.target }}
+          path: build/fibrin${{ runner.os == 'Windows' && '.exe' || '' }}
+          if-no-files-found: error
+          retention-days: 7

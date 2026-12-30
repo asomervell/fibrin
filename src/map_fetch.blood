@@ -96,7 +96,7 @@ fn map_region(url: str, id: i64, server: bool) -> Option<RelayRegion>
         needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
     let local = map_local(url)
     let policy = http.ClientFetchConfig { allow_http: local, allow_private_ips: local }
-    provide { http.DnsLookup, http.ClientFetch(policy) } {
+    provide { tls.Unaudited, http.DnsLookup, http.ClientFetch(policy) } {
         let .Some(values) = map_fetch(url, id, server) else { return .None }
         return .Some(values[map_pick(values)].clone())
     }

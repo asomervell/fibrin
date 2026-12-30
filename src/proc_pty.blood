@@ -133,7 +133,7 @@ fn proc_terminal(mut p: ProcPipe, fd: std.os.Fd) -> ProcOutput needs { std.os.Li
 
 fn proc_end_terminal(move fd: std.os.Fd, pid: i32) needs { std.os.Libc, std.sys.ProcSys } {
     std.os.close(move fd) ?? ()
-    if pid <= 0 { return }
+    if std.os.target() == .Windows || pid <= 0 { return }
     if std.sys.ProcSys.kill(0 - pid, std.sys.SIGKILL) != 0 {
         let _ = std.sys.ProcSys.kill(pid, std.sys.SIGKILL)
     }

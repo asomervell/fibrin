@@ -201,7 +201,11 @@ priv fn application(c: Cli) -> u8
         policy.argv[0] = executable
     }
     if policy.require_key { policy.auth = ssh_auth_load(c.authorized)? }
-    if !policy.root.is_empty() {
+    if std.os.target() == .Windows {
+        if policy.shell || !policy.root.is_empty() || !policy.argv.is_empty() || !plan.socket.is_empty() {
+            return cli_error("Windows cannot host SSH, file, exec or Unix socket services")
+        }
+    } else if !policy.root.is_empty() {
         let check = sftp_server(policy.root, policy.mode)?
         check.close()
     }
@@ -258,6 +262,13 @@ priv fn application(c: Cli) -> u8
 pub fn main() -> u8 {
     provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, Interfaces, std.Unsafe } {
         let .Some(c) = cli_args(std.os.args()) else { return cli_error("Invalid arguments. Try fibrin --help") }
+        if std.os.target() == .Windows {
+            // Windows reports synthetic Unix mode bits. Do not create or
+            // accept saved identities until we can verify their ACLs.
+            if c.command == "genkey" && c.r#region != "list" || !c.key.is_empty() && c.key != "new" || !c.identity.is_empty() {
+                return cli_error("Use --key=new on Windows. Saved identities require POSIX permissions.")
+            }
+        }
         if c.command == "socks" && c.address.contains(".") && std.sys.which(c.address, .BinaryOnly).is_some() {
             if (try c.argv.insert(0, c.address.clone())) is .Err(_) { return cli_error("Invalid command") }
             c.address = ""

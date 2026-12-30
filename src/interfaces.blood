@@ -1,6 +1,6 @@
 namespace fibrin
 
-// Blood 0.0.25's Net.local_addrs only lists IPv4. Use the same system
+// Blood 0.0.28's Net.local_addrs only lists IPv4. Use the same system
 // interface list for IPv6 on 64-bit Darwin and Linux, copying addresses
 // before releasing the list. Other hosts can supply Config.ipv6 directly.
 pub shareable extern service Interfaces {

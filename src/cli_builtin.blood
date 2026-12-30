@@ -166,7 +166,7 @@ priv fn cli_map_command(c: Cli) -> u8
     let url = if c.derpmap_url.is_empty() { std.sys.Env.var("TAILCAT_DERPMAP_URL") ?? "" } else { c.derpmap_url.clone() }
     let local = map_local(url)
     let policy = http.ClientFetchConfig { allow_http: local, allow_private_ips: local }
-    provide { http.DnsLookup, http.ClientFetch(policy) } {
+    provide { tls.Unaudited, http.DnsLookup, http.ClientFetch(policy) } {
         if c.command == "genkey" { return cli_genkey(c, url) }
         let .Some(address) = cli_resolve(c.address, url) else { return cli_error("Cannot resolve Tailcat address and DERP region") }
         defer std.text.zeroize(mut address)
@@ -180,7 +180,7 @@ fn cli_builtin(c: Cli) -> Option<u8>
     if !c.hybrid { return .Some(cli_error("Fibrin requires hybrid ML-KEM-768")) }
     match c.command {
         "help" => .Some(cli_emit(cli_help())),
-        "version" => .Some(cli_emit("fibrin 0.3.1 (Tailcat 755f7077, hybrid ML-KEM-768)")),
+        "version" => .Some(cli_emit("fibrin 0.4.0 (Tailcat 755f7077, hybrid ML-KEM-768)")),
         "genkey" | "resolve" => .Some(cli_map_command(c)),
         "printpub" => .Some(cli_printpub(c)),
         "readme" => {

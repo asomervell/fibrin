@@ -62,6 +62,7 @@ fn proc_session_modes(argv: Vec<str>, env: Vec<str>, terminal: bool, cols: u16, 
                        input: std.bytes.Bytes.new() }
     errdefer p.close()
     if terminal {
+        if std.os.target() == .Windows { fail .Unavailable }
         let (master, pid, veof) = proc_pty(argv, env, cols, rows, cwd, modes)?
         p.veof = veof
         p.masters.push_linear(move master)
@@ -145,6 +146,7 @@ fn ProcPipe.turn(mut p: ProcPipe, data: [u8], eof: bool) -> ProcOutput
         let r = try p.step(mut child)
         p.pipes.push_linear(move child)
         r
+    } else if std.os.target() == .Windows { fail .Closed
     } else if p.masters.try_pop() is .Some(fd) {
         let r = try proc_terminal(mut p, fd)
         p.masters.push_linear(move fd)
@@ -158,6 +160,7 @@ fn ProcPipe.turn(mut p: ProcPipe, data: [u8], eof: bool) -> ProcOutput
 
 fn ProcPipe.resize(mut p: ProcPipe, cols: u16, rows: u16)
         needs { std.os.Libc } fails { Error } {
+    if std.os.target() == .Windows { fail .Unavailable }
     if p.masters.is_empty_linear() || p.exit.is_some() { fail .Invalid }
     proc_size(p.masters.view_linear()[0], cols, rows)?
 }

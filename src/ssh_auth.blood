@@ -74,7 +74,7 @@ fn ssh_auth_load(spec: str) -> SshAuth
         fails { Error } {
     let auth = SshAuth {}
     let policy = http.ClientFetchConfig { allow_http: false, allow_private_ips: false }
-    provide { http.DnsLookup, http.ClientFetch(policy) } {
+    provide { tls.Unaudited, http.DnsLookup, http.ClientFetch(policy) } {
         for source in std.text.split(spec, ",") {
             sa_add_source(mut auth, sa_source(std.text.trim(source))?)?
         }
