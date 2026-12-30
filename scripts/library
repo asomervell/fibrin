@@ -1,0 +1,19 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/.."
+root=$PWD
+. "$root/scripts/toolchain"
+mkdir -p sdk/fibrin/lib
+cd build/host
+dest="$root/sdk/fibrin/lib"
+case "$(uname -s)" in
+    Darwin) name=libfibrin.dylib ;;
+    Linux) name=libfibrin.so ;;
+    *) echo "Unsupported target" >&2; exit 1 ;;
+esac
+go build -trimpath -tags "$(cat build-tags.txt)" -buildmode=c-shared -o "$dest/$name" ./cmd/libtailcat
+cp cmd/libtailcat/tailcat.h "$dest/"
+if [ "$(uname -s)" = Darwin ]; then
+    install_name_tool -id "@rpath/$name" "$dest/$name"
+    codesign --force -s - "$dest/$name"
+fi

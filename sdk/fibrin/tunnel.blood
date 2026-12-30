@@ -1,0 +1,133 @@
+namespace fibrin
+
+@derive(Copy)
+pub struct Client { priv id: u64 }
+@derive(Copy)
+pub struct Server { priv id: u64 }
+@derive(Copy)
+pub struct Listener { priv id: u64, priv protocol: Protocol }
+@derive(Copy)
+pub struct Connection { priv id: u64, pub protocol: Protocol }
+
+@derive(Copy, std.Eq)
+pub enum Protocol { Tcp, Udp }
+
+@derive(std.Json)
+pub struct ClientConfig {
+    pub address: str
+    pub key: str = ""
+    pub derp_map_url: str = ""
+}
+
+@derive(std.Json)
+pub struct ServerConfig {
+    pub key: str = ""
+    pub preshared_key: str = ""
+    pub region_id: i64 = 0
+    pub derp_map_url: str = ""
+    pub allowed_clients: Vec<str> = []
+    pub udp_idle_timeout: f64 = 0.0
+}
+
+@derive(std.Json)
+pub struct ServerInfo { pub address: str, pub public_key: str, pub local_address: str }
+
+priv fn protocol_id(proto: Protocol) -> i32 {
+    match proto { .Tcp => 1, .Udp => 2 }
+}
+
+priv fn resource(config: str, server: i32) -> u64 needs { Transport } fails { Error } {
+    provide { std.mem.Arena } {
+        let c = std.ffi.CStr.from_str(config) catch { std.Malformed {} => fail .Invalid }
+        value(Transport.create(server, c))?
+    }
+}
+
+pub fn Client.new(config: ClientConfig) -> Client needs { Transport } fails { Error } {
+    .{ id: resource(std.json.encode(config), 0)? }
+}
+
+pub fn Server.new(config: ServerConfig) -> Server needs { Transport } fails { Error } {
+    Server.from_json(std.json.encode(config))?
+}
+
+/// Also accepts an embedded DERP region for a private or offline relay.
+pub fn Server.from_json(config: str) -> Server needs { Transport } fails { Error } {
+    .{ id: resource(config, 1)? }
+}
+
+pub fn Server.start(s: Server, t: Token) needs { Transport } fails { Error } {
+    check(Transport.start(s.id, t.id))?
+}
+
+pub fn Server.info(s: Server, t: Token) -> ServerInfo needs { Transport } fails { Error } {
+    info_for<ServerInfo>(s.id, t)?
+}
+
+pub fn Server.listen(s: Server, t: Token, protocol: Protocol, port: u16) -> Listener needs { Transport } fails { Error } {
+    .{ id: value(Transport.open(1, s.id, t.id, port, protocol_id(protocol)))?, protocol: protocol }
+}
+
+pub fn Listener.accept(l: Listener, t: Token) -> Connection needs { Transport } fails { Error } {
+    .{ id: value(Transport.accept(l.id, t.id))?, protocol: l.protocol }
+}
+
+pub fn Client.dial(c: Client, t: Token, protocol: Protocol, port: u16) -> Connection needs { Transport } fails { Error } {
+    .{ id: value(Transport.open(0, c.id, t.id, port, protocol_id(protocol)))?, protocol: protocol }
+}
+
+/// Wait for initial DERP discovery. Tailcat caches the first acknowledgement.
+/// To verify continued access, attempt an operation on the data path.
+pub fn Client.ping_ms(c: Client, t: Token) -> u64 needs { Transport } fails { Error } {
+    value(Transport.ping(c.id, t.id))?
+}
+
+@derive(Copy)
+pub enum Access { Allow, Revoke }
+
+/// The first change restricts admission to the resulting list.
+/// Revocation also disconnects an active client.
+pub fn Server.access(s: Server, t: Token, key: str, action: Access) needs { Transport } fails { Error } {
+    provide { std.mem.Arena } {
+        let c = std.ffi.CStr.from_str(key) catch { std.Malformed {} => fail .Invalid }
+        let allow: i32 = match action { .Allow => 1, .Revoke => 0 }
+        check(Transport.admit(s.id, t.id, c, allow))?
+    }
+}
+
+/// Reads one datagram or up to out.len() stream bytes. TCP EOF is .Eof.
+pub fn Connection.read(c: Connection, t: Token, mut out: [u8]) -> u64 needs { Transport } fails { Error } {
+    if out.is_empty() { fail .Invalid }
+    value(Transport.read(c.id, t.id, mut out))?
+}
+
+pub fn Connection.write(c: Connection, t: Token, bytes: [u8]) -> u64 needs { Transport } fails { Error } {
+    value(Transport.write(c.id, t.id, bytes))?
+}
+
+/// A single UDP datagram or a complete TCP write, including partial writes.
+pub fn Connection.send(c: Connection, t: Token, bytes: [u8]) needs { Transport } fails { Error } {
+    if c.protocol == .Udp {
+        if bytes.len() > 1232 { fail .Invalid }
+        if c.write(t, bytes)? != bytes.len() { fail .TransportFailure }
+        return
+    }
+    let sent: u64 = 0
+    while sent < bytes.len() {
+        let n = c.write(t, bytes[sent..])?
+        if n == 0 { fail .TransportFailure }
+        sent += n
+    }
+}
+
+pub fn Connection.close_write(c: Connection, t: Token) needs { Transport } fails { Error } {
+    check(Transport.finish(c.id, t.id))?
+}
+
+pub fn Client.drain(c: Client, t: Token) needs { Transport } fails { Error } { check(Transport.drain(c.id, t.id))? }
+pub fn Server.drain(s: Server, t: Token) needs { Transport } fails { Error } { check(Transport.drain(s.id, t.id))? }
+
+pub fn Client.close(c: Client) needs { Transport } { let _ = Transport.close(c.id) }
+pub fn Server.close(s: Server) needs { Transport } { let _ = Transport.close(s.id) }
+pub fn Listener.close(l: Listener) needs { Transport } { let _ = Transport.close(l.id) }
+pub fn Connection.close(c: Connection) needs { Transport } { let _ = Transport.close(c.id) }

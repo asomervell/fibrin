@@ -1,0 +1,66 @@
+namespace fibrin
+
+// Copyright (c) Tailscale Inc & contributors
+// SPDX-License-Identifier: BSD-3-Clause
+// Tailcat wire.go, revision 755f7077
+
+test "wire reads the Tailcat address vector" {
+    let .Some(address) = read_address("tcomFwWCCcjS5nKNqAod034nWoJZW0LZqDhhC8U_dKdnDRYQ8uNGFpGQEu") else { assert false
+        return }
+    assert address.r#region == 302
+    assert address.node.len() == 32
+    assert address.node[0] == 156
+    assert address.node[31] == 52
+    assert address.disco.is_empty()
+    assert address.psk.is_empty()
+    assert address.regions.is_empty()
+    assert !address.hybrid
+}
+
+test "wire defaults optional fields and reads negative region" {
+    let .Some(address) = read_address("tcoWFwWCAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA") else { assert false
+        return }
+    assert address.node.len() == 32
+    assert address.r#region == 0
+    assert !address.hybrid
+    let .Some(negative) = read_address("tcomFwWCAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAGFpIA") else { assert false
+        return }
+    assert negative.r#region == -1
+}
+
+test "wire retains nested region array bytes" {
+    let .Some(address) = read_address("tcomFwWCAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAGFygaFheIIg9Q") else { assert false
+        return }
+    assert address.regions.len() == 7
+    assert address.regions[0] == 129
+    assert address.regions[1] == 161
+    assert address.regions[2] == 97
+    assert address.regions[3] == 120
+    assert address.regions[4] == 130
+    assert address.regions[5] == 32
+    assert address.regions[6] == 245
+}
+
+test "wire validates the short key after reading hybrid flag" {
+    let .Some(address) = read_address("tco2FwWCAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAGFxUAAAAAAAAAAAAAAAAAAAAABhefU") else { assert false
+        return }
+    assert address.hybrid
+    assert address.psk.len() == 16
+    assert read_address("tcomFwWCAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAGFxUAAAAAAAAAAAAAAAAAAAAAA") is .None
+}
+
+test "wire rejects malformed framing and fields" {
+    assert read_address("") is .None
+    assert read_address("tc") is .None
+    assert read_address("tc=") is .None
+    assert read_address("tc+/8") is .None
+    assert read_address("tcoA") is .None
+    assert read_address("tcv_8") is .None
+    assert read_address("tcoWFwWCA") is .None
+    assert read_address("tcoWFwWCAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA") is .None
+    assert read_address("tcomFwWCAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAGFwEA") is .None
+    assert read_address("tcomFwWCAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAGF4AA") is .None
+    assert read_address("tcomFwWCAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAGFygfY") is .None
+    assert read_address("tcomFwWCAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAGFyn_8") is .None
+    assert read_address("tcomFwWCAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAGFygaFheA") is .None
+}

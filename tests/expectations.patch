@@ -1,0 +1,30 @@
+diff --git a/cmd/tailcat/cli_test.go b/cmd/tailcat/cli_test.go
+index e9e092a..2cc1fc0 100644
+--- a/cmd/tailcat/cli_test.go
++++ b/cmd/tailcat/cli_test.go
+@@ -339,5 +339,5 @@ func TestHelpGoesToStdout(t *testing.T) {
+ 		t.Fatalf("--serve: %v", err)
+ 	}
+-	if !strings.Contains(stdout, "tailcat serve [flags]") {
++	if !strings.Contains(stdout, "fibrin serve [flags]") {
+ 		t.Errorf("--serve stdout = %q; want serve help text", stdout)
+ 	}
+diff --git a/tailcat_test.go b/tailcat_test.go
+index c56295c..0040357 100644
+--- a/tailcat_test.go
++++ b/tailcat_test.go
+@@ -1728,4 +1728,5 @@ func TestClientAcceptsAddrWithoutPresharedKey(t *testing.T) {
+ 	priv := key.NewNode()
+ 	addr := (&ConnInfo{
++		Hybrid:            true,
+ 		ServerPublic:      NodePublic{priv.Public()},
+ 		ServerDiscoPublic: DiscoPublicForNode(priv),
+@@ -1958,5 +1959,7 @@ func TestHybridTunnel(t *testing.T) {
+ 	classicInfo.Hybrid = false
+ 	classic := &Client{Server: classicInfo.Addr(), Logf: mkLogger(t, "classic-client")}
+-	PingForTest(t, s, classic) // the pre-WireGuard discovery handshake still works
++	if _, err := classic.Ping(context.Background()); err == nil || !strings.Contains(err.Error(), "ML-KEM-768") {
++		t.Fatalf("expected classic rejection, got %v", err)
++	}
+ 	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+ 	if conn, err := classic.DialTCPPort(ctx, 80); err == nil {

@@ -1,0 +1,13 @@
+Package {
+    name: "fibrin"
+    version: "0.1.0"
+    ffi: Ffi {
+        symbols: ["mesh_*"]
+        common: Link {
+            c_sources: ["binding.c"]
+            lib_dirs: ["lib"]
+            libs: ["fibrin"]
+        }
+        macos: Link { ld_flags: ["-Wl,-rpath,@loader_path/lib"] }
+    }
+}

@@ -1,0 +1,6 @@
+Package {
+    name: "fibrin"
+    version: "0.1.0"
+    ffi: Ffi { symbols: ["fb_*"] }
+    toolchain: "0.0.25"
+}

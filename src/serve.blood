@@ -1,0 +1,143 @@
+namespace fibrin
+
+// Copyright (c) Tailscale Inc & contributors
+// SPDX-License-Identifier: BSD-3-Clause
+// Ported from github.com/tailscale/tailcat cmd/tailcat at 755f7077.
+
+@derive(std.Json)
+struct ServeSet {
+    ports: Vec<u64>,
+    services: Vec<str>,
+    targets: Vec<Target>,
+    socket: str
+}
+
+@derive(std.Json)
+struct Target {
+    port: u64,
+    address: str
+}
+
+priv fn digits_only(s: str) -> bool {
+    for c in s.chars() {
+        if c < 48 || c > 57 { return false }
+    }
+    !s.is_empty()
+}
+
+fn serve_port(s: str) -> Option<u64> {
+    if s.is_empty() { return .None }
+    let port: u64 = 0
+    for c in s.chars() {
+        if c < 48 || c > 57 { return .None }
+        port = port * 10 + c.to_u64() - 48
+        if port > 65535 { return .None }
+    }
+    if port == 0 { return .None }
+    .Some(port)
+}
+
+fn serve_service(s: str) -> bool {
+    s == "ssh" || s == "no-auth-ssh" || s == "files" || s == "exec" || s == "exit-node" || s == "perf"
+}
+
+fn serve_socket(s: str) -> Option<str> {
+    if s.starts_with("/") { return .Some("unix:$s") }
+    if s.starts_with("unix:") && s != "unix:" { return .Some(s.clone()) }
+    .None
+}
+
+fn serve_host(s: str) -> bool {
+    if s.is_empty() { return false }
+    if s.contains(" ") || s.contains("\t") || s.contains("\n") || s.contains("\r") || s.contains("/") { return false }
+    if s.starts_with("[") {
+        if !s.ends_with("]") || s == "[]" { return false }
+        let parts = std.text.split(s, "[")
+        let ends = std.text.split(s, "]")
+        return parts.len() == 2 && ends.len() == 2 && s.contains(":")
+    }
+    !s.contains(":") && !s.contains("[") && !s.contains("]")
+}
+
+fn serve_address(s: str) -> Option<str> {
+    if s.starts_with("/") || s.starts_with("unix:") { return serve_socket(s) }
+    if !s.contains(":") {
+        let .Some(port) = serve_port(s) else { return .None }
+        return .Some("localhost:$port")
+    }
+    let .Ok(pair) = try std.text.rsplit_once(s, ":") else { return .None }
+    if !serve_host(pair.before) { return .None }
+    let .Some(port) = serve_port(pair.after) else { return .None }
+    .Some("${pair.before}:$port")
+}
+
+fn serve_range(s: str) -> Option<(u64, u64)> {
+    if s == "all" { return .Some((1, 65535)) }
+    if !s.contains("-") {
+        let .Some(port) = serve_port(s) else { return .None }
+        return .Some((port, port))
+    }
+    let .Ok(pair) = try std.text.split_once(s, "-") else { return .None }
+    let .Some(a) = serve_port(pair.before) else { return .None }
+    let .Some(b) = serve_port(pair.after) else { return .None }
+    if a > b { return .Some((b, a)) }
+    .Some((a, b))
+}
+
+fn parse_serve(spec: str) -> Option<ServeSet> {
+    match serve_plan(spec) {
+        .Ok(set) => .Some(set),
+        .Err(_) => .None,
+    }
+}
+
+fn serve_plan(spec: str) -> Result<ServeSet, str> {
+    let result = ServeSet { ports: [], services: [], targets: [], socket: "" }
+    if spec.is_empty() { return .Ok(result) }
+    let seen: Set<u64> = Set.new()
+    let mapped: Map<u64, str> = Map.new()
+    let incompatible = ""
+    for raw in std.text.split(spec, ",") {
+        let item = std.text.trim(raw)
+        if item.is_empty() { return .Err("empty serve item") }
+        if serve_service(item) {
+            if item == "exit-node" || item == "exec" { incompatible = item.clone() }
+            result.services.push(item.clone())
+        } else if item.starts_with("/") || item.starts_with("unix:") {
+            if !result.socket.is_empty() { return .Err("more than one Unix socket for all ports") }
+            let .Some(socket) = serve_socket(item) else { return .Err("no Unix socket path") }
+            result.socket = socket
+        } else if item.contains(":") {
+            let .Ok(pair) = try std.text.split_once(item, ":") else { return .Err("invalid port mapping") }
+            let .Some(port) = serve_port(pair.before) else { return .Err("not a valid port") }
+            let .Some(address) = serve_address(pair.after) else {
+                if pair.after == "unix:" { return .Err("no Unix socket path") }
+                if pair.after.starts_with(":") || (!pair.after.contains(":") && !digits_only(pair.after)) {
+                    return .Err("not a port or host:port")
+                }
+                return .Err("not a valid port")
+            }
+            let prior = mapped.lookup(port) ?? ""
+            if prior.is_empty() {
+                mapped.insert(port, address.clone())
+                result.targets.push(Target { port: port, address: address })
+            } else if prior != address { return .Err("port $port is mapped to both $prior and $address") }
+            if seen.insert(port) { result.ports.push(port) }
+        } else {
+            let .Some((low, high)) = serve_range(item) else {
+                if item.contains("/") { return .Err("relative path is not a port; use unix: before the path") }
+                return .Err("not a valid port or service")
+            }
+            if result.ports.len() < 65535 {
+                for port in low..(high + 1) {
+                    if seen.insert(port) { result.ports.push(port) }
+                }
+            }
+        }
+    }
+    if !result.socket.is_empty() {
+        if !incompatible.is_empty() { return .Err("catch-all socket conflicts with $incompatible service") }
+        if result.ports.len() == 65535 { return .Err("catch-all socket conflicts with \"all\"") }
+    }
+    .Ok(result)
+}

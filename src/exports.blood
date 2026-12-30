@@ -1,0 +1,102 @@
+namespace fibrin
+
+// Caller owns every buffer. A zero result is always failure, including
+// a trap in the Blood runtime. No native pointer escapes a call.
+priv fn emit(bytes: [u8], mut out: [u8]) -> u64 {
+    if bytes.len() > out.len() { return 0 }
+    for i in 0..bytes.len() { out[i] = bytes[i] }
+    bytes.len()
+}
+
+@export("fb_encode")
+pub fn fb_encode(node: [u8], disco: [u8], psk: [u8], hybrid: bool,
+                 r#region: i64, regions: [u8], mut out: [u8]) -> u64 {
+    let values: Vec<RelayRegion> = []
+    if !regions.is_empty() {
+        values = std.json.decode_bytes<Vec<RelayRegion>>(regions) catch { std.json.Bad { .. } => return 0 }
+    }
+    emit(make_address(node, disco, psk, hybrid, r#region, pack_regions(values)), mut out)
+}
+
+@derive(std.Json)
+priv struct Decoded {
+    node: Vec<u8>
+    disco: Vec<u8>
+    psk: Vec<u8>
+    hybrid: bool
+    r#region: i64
+    regions: Vec<RelayRegion>
+}
+
+@export("fb_decode")
+pub fn fb_decode(input: [u8], mut out: [u8]) -> u64 {
+    if input.len() > 65536 { return 0 }
+    let text = std.text.from_utf8_slice(input) catch { std.Malformed {} => return 0 }
+    let .Some(a) = read_address(text) else { return 0 }
+    let .Some(relays) = unpack_regions(a.regions) else { return 0 }
+    let json = std.json.encode(Decoded {
+        node: a.node.clone(), disco: a.disco.clone(), psk: a.psk.clone(),
+        hybrid: a.hybrid, r#region: a.r#region, regions: relays
+    })
+    // A compact CBOR array can expand to a larger JSON record. Let the
+    // caller retry once with the exact capacity, subject to its limit.
+    if json.len() > out.len() { return json.len() }
+    emit(json, mut out)
+}
+
+@export("fb_peer_ip")
+pub fn fb_peer_ip(node: [u8], mut out: [u8]) -> u64 {
+    emit(peer_ip(node), mut out)
+}
+
+@export("fb_ping")
+pub fn fb_ping(node: [u8], disco: [u8], mut out: [u8]) -> u64 {
+    emit(meow_ping(node, disco), mut out)
+}
+
+@export("fb_pong")
+pub fn fb_pong(mut out: [u8]) -> u64 {
+    emit(meow_pong(), mut out)
+}
+
+@export("fb_packet")
+pub fn fb_packet(input: [u8]) -> u8 {
+    if is_meowed(input) { return 2 }
+    if is_meow(input) { return 1 }
+    0
+}
+
+@export("fb_hello")
+pub fn fb_hello(input: [u8], mut out: [u8]) -> u64 {
+    let .Some(h) = read_meow(input) else { return 0 }
+    let buf = std.bytes.Bytes.new()
+    buf.push_bytes(h.node)
+    buf.push_bytes(h.disco)
+    buf.push_bytes(h.instance)
+    emit(buf.view_of(), mut out)
+}
+
+@export("fb_serve")
+pub fn fb_serve(input: [u8], mut out: [u8]) -> u64 {
+    let spec = std.text.from_utf8_slice(input) catch { std.Malformed {} => return 0 }
+    match serve_plan(spec) {
+        .Ok(set) => emit(std.json.encode(set), mut out),
+        .Err(reason) => emit(reason, mut out),
+    }
+}
+
+@export("fb_forward")
+pub fn fb_forward(host: [u8], input: [u8], mut out: [u8]) -> u64 {
+    let bind = std.text.from_utf8_slice(host) catch { std.Malformed {} => return 0 }
+    let spec = std.text.from_utf8_slice(input) catch { std.Malformed {} => return 0 }
+    let .Some(mapping) = parse_forward(bind, spec) else { return 0 }
+    emit(std.json.encode(mapping), mut out)
+}
+
+@export("fb_dns")
+pub fn fb_dns(input: [u8], mut out: [u8]) -> u64 {
+    let name = std.text.from_utf8_slice(input) catch { std.Malformed {} => return 0 }
+    let reason = dns_error(name)
+    if reason.is_empty() { return emit("ok", mut out) }
+    emit(reason, mut out)
+}

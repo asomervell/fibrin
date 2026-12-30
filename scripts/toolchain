@@ -1,0 +1,7 @@
+# Include the target in cgo's cache key as well as the linker environment.
+if [ "$(uname -s)" = Darwin ] && [ "${FIBRIN_TARGET_SET:-}" != 1 ]; then
+    export FIBRIN_TARGET_SET=1
+    export MACOSX_DEPLOYMENT_TARGET=15.0
+    export CGO_CFLAGS="${CGO_CFLAGS:--O2 -g} -mmacosx-version-min=15.0"
+    export CGO_LDFLAGS="${CGO_LDFLAGS:--O2 -g} -mmacosx-version-min=15.0"
+fi

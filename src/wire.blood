@@ -1,0 +1,132 @@
+namespace fibrin
+
+// Copyright (c) Tailscale Inc & contributors
+// SPDX-License-Identifier: BSD-3-Clause
+// Ported from github.com/tailscale/tailcat wire.go, revision 755f7077.
+
+struct WireAddress {
+    node: Vec<u8>
+    disco: Vec<u8>
+    psk: Vec<u8>
+    hybrid: bool
+    r#region: i64
+    regions: Vec<u8>
+}
+
+@derive(Copy)
+struct WireHead {
+    kind: u8
+    value: u64
+    next: u64
+}
+
+fn wire_decode(text: str) -> Option<Vec<u8>> {
+    if text.len() > 65536 || !text.starts_with("tc") { return .None }
+    let .Some(payload) = std.text.get_view(text, 2, text.len()) else { return .None }
+    let bytes = std.enc.base64_decode_vec(payload, .UrlNoPad) catch { std.Malformed {} => return .None }
+    .Some(bytes)
+}
+
+fn wire_head(data: [u8], at: u64) -> Option<WireHead> {
+    if at >= data.len() { return .None }
+    let kind = data[at] / 32
+    let info = data[at] % 32
+    let next = at + 1
+    if info < 24 { return .Some(WireHead { kind: kind, value: info.to_u64(), next: next }) }
+    if info > 27 || kind == 7 { return .None }
+    let width: u64 = 1
+    if info == 25 { width = 2 }
+    if info == 26 { width = 4 }
+    if info == 27 { width = 8 }
+    if width > data.len() - next { return .None }
+    let value: u64 = 0
+    for i in 0..width {
+        value = value * 256 + data[next + i].to_u64()
+    }
+    .Some(WireHead { kind: kind, value: value, next: next + width })
+}
+
+fn wire_skip(data: [u8], at: u64, depth: u64) -> Option<u64> {
+    if depth > 32 { return .None }
+    let .Some(head) = wire_head(data, at) else { return .None }
+    if head.kind <= 1 { return .Some(head.next) }
+    if head.kind == 7 && (head.value == 20 || head.value == 21) { return .Some(head.next) }
+    if head.value > data.len() - head.next { return .None }
+    if head.kind == 2 || head.kind == 3 {
+        let end = head.next + head.value
+        if head.kind == 3 && !std.bytes.is_valid_utf8_range(data, head.next, end) { return .None }
+        return .Some(end)
+    }
+    if head.kind != 4 && head.kind != 5 { return .None }
+    let count = head.value
+    if head.kind == 5 { count *= 2 }
+    let pos = head.next
+    for i in 0..count {
+        let .Some(end) = wire_skip(data, pos, depth + 1) else { return .None }
+        pos = end
+    }
+    .Some(pos)
+}
+
+fn wire_regions(data: [u8], head: WireHead) -> Option<u64> {
+    if head.kind != 4 || head.value > data.len() - head.next { return .None }
+    let pos = head.next
+    for i in 0..head.value {
+        if pos >= data.len() || data[pos] / 32 != 5 { return .None }
+        let .Some(end) = wire_skip(data, pos, 1) else { return .None }
+        pos = end
+    }
+    .Some(pos)
+}
+
+fn wire_copy(data: [u8], start: u64, end: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in start..end { out.push(data[i]) }
+    out
+}
+
+fn read_address(text: str) -> Option<WireAddress> {
+    let .Some(data) = wire_decode(text) else { return .None }
+    let .Some(root) = wire_head(data, 0) else { return .None }
+    if root.kind != 5 || root.value == 0 || root.value > 6 { return .None }
+    let seen: Set<u8> = Set.new()
+    let node: Vec<u8> = []
+    let disco: Vec<u8> = []
+    let psk: Vec<u8> = []
+    let regions: Vec<u8> = []
+    let hybrid = false
+    let region_id: i64 = 0
+    let pos = root.next
+    for i in 0..root.value {
+        let .Some(key) = wire_head(data, pos) else { return .None }
+        if key.kind != 3 || key.value != 1 || key.next >= data.len() { return .None }
+        let field = data[key.next]
+        if !seen.insert(field) { return .None }
+        let start = key.next + 1
+        let .Some(head) = wire_head(data, start) else { return .None }
+        pos = head.next
+        if field == 112 || field == 107 || field == 113 {
+            if head.kind != 2 || head.value > data.len() - pos { return .None }
+            if head.value != 32 && !(field == 113 && head.value == 16) { return .None }
+            let end = pos + head.value
+            if field == 112 { node = wire_copy(data, pos, end) }
+            if field == 107 { disco = wire_copy(data, pos, end) }
+            if field == 113 { psk = wire_copy(data, pos, end) }
+            pos = end
+        } else if field == 121 {
+            if head.kind != 7 || (head.value != 20 && head.value != 21) { return .None }
+            hybrid = head.value == 21
+        } else if field == 105 {
+            if head.kind > 1 || head.value > 9223372036854775807 { return .None }
+            region_id = head.value.to_i64()
+            if head.kind == 1 { region_id = -1 - region_id }
+        } else if field == 114 {
+            let .Some(end) = wire_regions(data, head) else { return .None }
+            regions = wire_copy(data, start, end)
+            pos = end
+        } else { return .None }
+    }
+    if pos != data.len() || node.len() != 32 { return .None }
+    if !psk.is_empty() && (psk.len() == 16) != hybrid { return .None }
+    .Some(WireAddress { node: node, disco: disco, psk: psk, hybrid: hybrid, r#region: region_id, regions: regions })
+}

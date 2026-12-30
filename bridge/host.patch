@@ -1,0 +1,737 @@
+diff --git a/cmd/tailcat/forward.go b/cmd/tailcat/forward.go
+index 1912b64..88152ea 100644
+--- a/cmd/tailcat/forward.go
++++ b/cmd/tailcat/forward.go
+@@ -7,4 +7,5 @@
+ 	"context"
+ 	"fmt"
++	"github.com/tailscale/tailcat/internal/native"
+ 	"net"
+ 	"net/netip"
+@@ -12,5 +13,4 @@
+ 	"os/signal"
+ 	"strconv"
+-	"strings"
+ 	"sync"
+ 	"syscall"
+@@ -163,42 +163,12 @@ func forwardListener(ctx context.Context, logf logger.Logf, cl *tailcat.Client,
+ 
+ func parseForwardSpec(bind, spec string) (forwardSpec, error) {
+-	local, target, hasColon := strings.Cut(spec, ":")
+-	if !hasColon {
+-		target = local
++	m, err := native.Forward(bind, spec)
++	if err != nil {
++		return forwardSpec{}, fmt.Errorf("expected [local:]port or local:IP:port")
+ 	}
+-	var localPort uint16
+-	var err error
+-	if !hasColon || local != "0" { // local port 0 asks the OS for a free port
+-		localPort, err = parseForwardPort(local)
+-		if err != nil {
+-			return forwardSpec{}, fmt.Errorf("local port: %w", err)
+-		}
+-	}
+-	mapping := forwardSpec{listenAddr: net.JoinHostPort(bind, strconv.Itoa(int(localPort)))}
+-	if !hasColon {
+-		mapping.port, err = parseForwardPort(target)
+-		if err != nil {
+-			return forwardSpec{}, fmt.Errorf("remote port: %w", err)
+-		}
+-		return mapping, nil
+-	}
+-	remotePort, err := parseForwardPort(target)
+-	if err == nil {
+-		mapping.port = remotePort
+-		return mapping, nil
+-	}
+-	remoteAddr, err := netip.ParseAddrPort(target)
+-	if err != nil || remoteAddr.Port() == 0 {
+-		return forwardSpec{}, fmt.Errorf("remote target %q is not a port or address:port", target)
+-	}
+-	mapping.target = remoteAddr
+-	return mapping, nil
+-}
+-
+-func parseForwardPort(s string) (uint16, error) {
+-	p, err := strconv.ParseUint(s, 10, 16)
+-	if err != nil || p == 0 {
+-		return 0, fmt.Errorf("invalid port %q", s)
++	f := forwardSpec{listenAddr: m.Listen, port: m.Port}
++	if m.Target != "" {
++		f.target, err = netip.ParseAddrPort(m.Target)
+ 	}
+-	return uint16(p), nil
++	return f, err
+ }
+diff --git a/cmd/tailcat/tailcat.go b/cmd/tailcat/tailcat.go
+index f322095..9b2f905 100644
+--- a/cmd/tailcat/tailcat.go
++++ b/cmd/tailcat/tailcat.go
+@@ -11,4 +11,5 @@
+ 	"errors"
+ 	"fmt"
++	"github.com/tailscale/tailcat/internal/native"
+ 	"io"
+ 	"io/fs"
+@@ -24,5 +25,4 @@
+ 	"os/signal"
+ 	"path/filepath"
+-	"regexp"
+ 	"runtime"
+ 	"runtime/debug"
+@@ -101,7 +101,7 @@ func getLogf() logger.Logf {
+ // package-level flag value pointers.
+ func newRootCommand() *ff.Command {
+-	rootFS := ff.NewFlagSet("tailcat")
++	rootFS := ff.NewFlagSet("fibrin")
+ 	flagServe = rootFS.StringLong("serve", "", "comma-separated list of port numbers, port ranges, port mappings, Unix socket paths, or service names to serve; the same list the serve subcommand takes as arguments. Service names are: 'all' (serve all ports), 'exit-node' (run an exit node for all addresses), 'ssh' (public-key-authenticated SSH server; see serve's --ssh-authorized-keys flag), 'no-auth-ssh' (auth-free SSH server), 'files' (file server for SFTP clients; see serve's --files flag), 'exec' (run the command after -- for each connection, with the connection as its stdio), 'perf' (accept throughput tests from 'tailcat perf'). If empty, it accepts a single connection on any port, writes it to stdout, and exits.")
+-	flagKey = rootFS.StringLong("key", "", "'new' for an ephemeral key. If empty, the default saved key is used if it exists ('default' in server mode, 'client-default' in client modes; see genkey), else an ephemeral key. Otherwise the path to a *.private.json or a name like 'foo' to read it from $CONFIG/tailcat/keys/foo.private.json")
++	flagKey = rootFS.StringLong("key", "", "'new' for an ephemeral key. If empty, the default saved key is used if it exists ('default' in server mode, 'client-default' in client modes; see genkey), else an ephemeral key. Otherwise the path to a *.private.json or a name like 'foo' to read it from $CONFIG/fibrin/keys/foo.private.json")
+ 	flagVerbose = rootFS.BoolLong("verbose", "be verbose")
+ 	flagJSON = rootFS.BoolLong("json", "in server mode, write {\"listenAddr\": ...} JSON to stdout; with perf, write the results as JSON")
+@@ -115,5 +115,5 @@ func newRootCommand() *ff.Command {
+ 	flagSSHAuthorizedKeys = serveFS.StringLong("ssh-authorized-keys", "", "comma-separated SSH public key sources for the 'ssh' service: authorized_keys file paths, literal OpenSSH public key lines, or names like 'alice@github' (fetched from https://github.com/alice.keys). All sources are loaded and validated at startup.")
+ 	flagPSK = serveFS.BoolLongDefault("psk", true, "include a WireGuard pre-shared key in the tailcat address (recommended). Set false only for shorter addresses and compatibility with tailcat clients v0.5.0 and earlier; this weakens security.")
+-	flagHybrid = serveFS.BoolLong("hybrid", "EXPERIMENTAL: use the hybrid post-quantum (ML-KEM-768) WireGuard handshake, which doesn't depend on the tailcat address staying secret for its post-quantum protection. The address is shorter, with a 128-bit pre-shared key, but only works with clients that support the hybrid handshake; older clients reject it.")
++	flagHybrid = serveFS.BoolLongDefault("hybrid", true, "Required by Fibrin. EXPERIMENTAL: use the hybrid post-quantum (ML-KEM-768) WireGuard handshake, which doesn't depend on the tailcat address staying secret for its post-quantum protection. The address is shorter, with a 128-bit pre-shared key, but only works with clients that support the hybrid handshake; older clients reject it.")
+ 	flagLog = serveFS.BoolLong("log", "log an access record to stderr for each client that connects or is refused and each TCP connection or UDP flow it opens: the client's public key, the port or service reached, and whether it arrived directly or over a relay. Unlike --verbose, which turns on the library's debug logging, this logs only these events, tagged [peer] and [conn].")
+ 
+@@ -128,7 +128,7 @@ func newRootCommand() *ff.Command {
+ 	socksListen := socksFS.StringLong("listen", "127.0.0.1:0", "SOCKS5 proxy listen [address]:port; a bare port means localhost, a bare address means an OS-assigned port")
+ 
+-	keysDir := "$CONFIG/tailcat/keys"
++	keysDir := "$CONFIG/fibrin/keys"
+ 	if confDir, err := os.UserConfigDir(); err == nil {
+-		keysDir = filepath.Join(confDir, "tailcat", "keys")
++		keysDir = filepath.Join(confDir, "fibrin", "keys")
+ 	}
+ 	genkeyFS = ff.NewFlagSet("genkey").SetParent(rootFS)
+@@ -144,5 +144,5 @@ func newRootCommand() *ff.Command {
+ 
+ 	return &ff.Command{
+-		Name:      "tailcat",
++		Name:      "fibrin",
+ 		Usage:     "tailcat [flags] [<subcommand> [flags]] [args...]",
+ 		ShortHelp: "securely pipe or serve network connections over Tailscale's data plane (WireGuard®, NAT traversal), without Tailscale's control plane (central server, accounts)",
+@@ -305,5 +305,5 @@ func newRootCommand() *ff.Command {
+ const rootLongHelp = `Server mode, accept one connection (any port), write to stdout:
+ 
+-	tailcat
++	fibrin
+ 
+ Server mode, given ports (see "tailcat serve --help" for more):
+@@ -689,4 +689,9 @@ func usagef(format string, args ...any) error {
+ }
+ 
++func writeHelp(cmd *ff.Command, out io.Writer) {
++	var b strings.Builder
++	ffhelp.Command(cmd).WriteTo(&b)
++	fmt.Fprint(out, strings.ReplaceAll(b.String(), "tailcat ", "fibrin "))
++}
+ func main() {
+ 	root := newRootCommand()
+@@ -715,5 +720,5 @@ func main() {
+ 		// subcommand selected during the parse, or for the root
+ 		// command if none was.
+-		ffhelp.Command(root).WriteTo(os.Stdout)
++		writeHelp(root, os.Stdout)
+ 		os.Exit(0)
+ 	}
+@@ -726,5 +731,5 @@ func main() {
+ 		for _, sub := range root.Subcommands {
+ 			if sub.Name == "serve" {
+-				ffhelp.Command(sub).WriteTo(os.Stdout)
++				writeHelp(sub, os.Stdout)
+ 				os.Exit(0)
+ 			}
+@@ -736,5 +741,5 @@ func main() {
+ 	var ue usageError
+ 	if errors.As(err, &ue) || errors.Is(err, ff.ErrUnknownFlag) {
+-		ffhelp.Command(root).WriteTo(os.Stderr)
++		writeHelp(root, os.Stderr)
+ 		fmt.Fprintln(os.Stderr)
+ 	}
+@@ -799,28 +804,5 @@ func classifyTailcatAddrArg(arg string) (addr tailcat.Addr, dnsName string, err
+ // for tailcat address TXT lookups.
+ func validateDNSName(name string) error {
+-	if name == "" {
+-		return errors.New("name is empty")
+-	}
+-	if len(name) > 253 {
+-		return errors.New("name is longer than 253 bytes")
+-	}
+-	for label := range strings.SplitSeq(name, ".") {
+-		if label == "" {
+-			return errors.New("name contains an empty label")
+-		}
+-		if len(label) > 63 {
+-			return errors.New("name contains a label longer than 63 bytes")
+-		}
+-		if label[0] == '-' || label[len(label)-1] == '-' {
+-			return errors.New("name contains a label beginning or ending with a hyphen")
+-		}
+-		for _, c := range []byte(label) {
+-			if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' {
+-				continue
+-			}
+-			return fmt.Errorf("name contains invalid character %q", c)
+-		}
+-	}
+-	return nil
++	return native.ValidateDNS(name)
+ }
+ 
+@@ -872,5 +854,5 @@ func (derpMapCache) paths(url string) (dataPath, etagPath string, err error) {
+ 		return "", "", err
+ 	}
+-	base := filepath.Join(dir, "tailcat", "derpmap-"+neturl.QueryEscape(url))
++	base := filepath.Join(dir, "fibrin", "derpmap-"+neturl.QueryEscape(url))
+ 	return base + ".json", base + ".etag", nil
+ }
+@@ -1304,4 +1286,7 @@ func splitExecArgs(args []string) (positional, execArgs []string) {
+ // "--", or nil.
+ func server(logf logger.Logf, serveSpec string, execArgs []string) {
++	if !*flagHybrid {
++		log.Fatal("Fibrin requires hybrid ML-KEM-768")
++	}
+ 	portSet, services, targets, catchAllSocket, err := parsePortSet(serveSpec)
+ 	if err != nil {
+@@ -1631,25 +1616,19 @@ func server(logf logger.Logf, serveSpec string, execArgs []string) {
+ 	// the name of the service it reaches, for --log.
+ 	tcpHandler := func(port uint16) (handler func(net.Conn), service string) {
+-		if port == 22 && sshHandler != nil {
++		switch native.Select(port, perf.Port, portSet.Contains(port), sshHandler != nil, perfSrv != nil,
++			execHandler != nil, catchAllSocket != "", services.Contains("exit-node"), oneShotStdout) {
++		case native.SSH:
+ 			return sshHandler, sshServiceName
+-		}
+-		if port == perf.Port && perfSrv != nil {
++		case native.Performance:
+ 			return perfSrv.HandleTCP, "perf"
+-		}
+-		if portSet.Contains(port) {
++		case native.Proxy:
+ 			return tcpForwardTo(tcpTarget(port)), "forward"
+-		}
+-		if execHandler != nil {
++		case native.Command:
+ 			return execHandler, "exec"
+-		}
+-		if catchAllSocket != "" {
++		case native.Socket:
+ 			return tcpForwardTo(catchAllSocket), "forward"
+-		}
+-		if services.Contains("exit-node") {
+-			// Being an exit node includes localhost without needing
+-			// to specify all the local port ranges.
++		case native.Exit:
+ 			return tcpForwardTo(net.JoinHostPort("localhost", strconv.Itoa(int(port)))), "exit-node"
+-		}
+-		if oneShotStdout {
++		case native.Stdout:
+ 			return func(c net.Conn) {
+ 				_, err := io.Copy(os.Stdout, c)
+@@ -1675,8 +1654,5 @@ func server(logf logger.Logf, serveSpec string, execArgs []string) {
+ 			}, "stdout"
+ 		}
+-		if !portSet.Contains(port) {
+-			return nil, "" // RST
+-		}
+-		return tcpForwardTo(net.JoinHostPort("localhost", strconv.Itoa(int(port)))), "forward"
++		return nil, "" // RST
+ 	}
+ 
+@@ -1840,9 +1816,4 @@ func parseFilesFlag(v string) (*tailcat.FileService, string, error) {
+ }
+ 
+-var (
+-	portRangeRx = regexp.MustCompile(`^\d+-\d+$`)
+-	numRx       = regexp.MustCompile(`^\d+$`)
+-)
+-
+ // parsePortSet parses a serve spec. The spec is split on commas, and
+ // each item, with surrounding spaces trimmed, is classified purely
+@@ -1872,125 +1843,24 @@ func parseFilesFlag(v string) (*tailcat.FileService, string, error) {
+ // targets written as "unix:" and the path (see isSocketTarget).
+ func parsePortSet(s string) (ports set.Set[uint16], services set.Set[string], targets map[uint16]string, catchAll string, _ error) {
+-	services = set.Set[string]{}
+-	if s == "" {
+-		return nil, nil, nil, "", nil
++	plan, err := native.Serve(s)
++	if err != nil {
++		return nil, nil, nil, "", err
+ 	}
+-	ret := set.Set[uint16]{}
++	ports = set.Set[uint16]{}
++	services = set.Set[string]{}
+ 	targets = map[uint16]string{}
+-	s = strings.TrimSpace(s)
+-
+-	for r := range strings.SplitSeq(s, ",") {
+-		r = strings.TrimSpace(r)
+-		switch r {
+-		case "all":
+-			for i := 1; i <= 65535; i++ {
+-				ret.Add(uint16(i))
+-			}
+-			continue
+-		case "ssh", "no-auth-ssh", "files":
+-			if !tailCatSSHEnabled {
+-				return nil, nil, nil, "", fmt.Errorf("SSH support not included in binary per build tags")
+-			}
+-			services.Add(r)
+-			continue
+-		case "exit-node", "exec", "perf":
+-			services.Add(r)
+-			continue
+-		}
+-		if target, ok, err := parseSocketTarget(r); ok {
+-			if err != nil {
+-				return nil, nil, nil, "", err
+-			}
+-			if catchAll != "" {
+-				return nil, nil, nil, "", fmt.Errorf("more than one Unix socket (%s and %s) to serve all other ports; give each one a port, as in \"8022:%s\"", socketPath(catchAll), socketPath(target), r)
+-			}
+-			catchAll = target
+-			continue
+-		}
+-		if portStr, targetStr, ok := strings.Cut(r, ":"); ok {
+-			port, target, err := parsePortTarget(portStr, targetStr)
+-			if err != nil {
+-				return nil, nil, nil, "", err
+-			}
+-			if prev, ok := targets[port]; ok && prev != target {
+-				return nil, nil, nil, "", fmt.Errorf("port %d is mapped to both %v and %v", port, prev, target)
+-			}
+-			ret.Add(port)
+-			targets[port] = target
+-			continue
+-		}
+-		if !numRx.MatchString(r) && !portRangeRx.MatchString(r) {
+-			return nil, nil, nil, "", fmt.Errorf("%q is not a port, port range, port mapping, Unix socket path (starting with \"/\" or \"unix:\"), or service name (all, ssh, no-auth-ssh, files, exec, exit-node, perf)", r)
+-		}
+-		a, b := r, ""
+-		if portRangeRx.MatchString(r) {
+-			a, b, _ = strings.Cut(r, "-")
+-		}
+-
+-		lo, err := strconv.ParseUint(a, 10, 16)
+-		if err != nil {
+-			return nil, nil, nil, "", fmt.Errorf("%q is not a valid port", a)
+-		}
+-		hi := lo
+-		if b != "" {
+-			hi, err = strconv.ParseUint(b, 10, 16)
+-			if err != nil {
+-				return nil, nil, nil, "", fmt.Errorf("%q is not a valid port number", b)
+-			}
+-		}
+-		if hi < lo {
+-			hi, lo = lo, hi
+-		}
+-		if lo == 0 {
+-			return nil, nil, nil, "", fmt.Errorf("%q includes port 0, which is not a valid port", r)
+-		}
+-		for i := lo; i <= hi; i++ {
+-			ret.Add(uint16(i))
+-		}
+-	}
+-	if catchAll != "" {
+-		for _, svc := range []string{"exec", "exit-node"} {
+-			if services.Contains(svc) {
+-				return nil, nil, nil, "", fmt.Errorf("a Unix socket for all other ports can't be combined with the %s service, which also accepts all ports", svc)
+-			}
+-		}
+-		if len(ret) == 65535 {
+-			return nil, nil, nil, "", fmt.Errorf("a Unix socket for all other ports can't be combined with \"all\", which serves every port")
+-		}
+-	}
+-	return ret, services, targets, catchAll, nil
+-}
+-
+-// parsePortTarget parses the two halves of a "port:target" serve
+-// mapping. The target is a Unix-domain socket (see parseSocketTarget),
+-// a bare port, meaning that port on localhost, or a host:port (with an
+-// IPv6 host in brackets). It returns the served port and the target as
+-// a dialable host:port or a "unix:" socket target.
+-func parsePortTarget(portStr, targetStr string) (uint16, string, error) {
+-	port, err := strconv.ParseUint(portStr, 10, 16)
+-	if err != nil || port == 0 {
+-		return 0, "", fmt.Errorf("%q is not a valid port in mapping %q", portStr, portStr+":"+targetStr)
+-	}
+-	if target, ok, err := parseSocketTarget(targetStr); ok {
+-		if err != nil {
+-			return 0, "", err
+-		}
+-		return uint16(port), target, nil
++	for _, port := range plan.Ports {
++		ports.Add(port)
+ 	}
+-	if numRx.MatchString(targetStr) {
+-		p, err := strconv.ParseUint(targetStr, 10, 16)
+-		if err != nil || p == 0 {
+-			return 0, "", fmt.Errorf("%q is not a valid port in mapping %q", targetStr, portStr+":"+targetStr)
++	for _, svc := range plan.Services {
++		if !tailCatSSHEnabled && (svc == "ssh" || svc == "no-auth-ssh" || svc == "files") {
++			return nil, nil, nil, "", errors.New("SSH support not included in this build")
+ 		}
+-		return uint16(port), net.JoinHostPort("localhost", targetStr), nil
+-	}
+-	host, targetPort, err := net.SplitHostPort(targetStr)
+-	if err != nil || host == "" {
+-		return 0, "", fmt.Errorf("target %q in mapping %q is not a port or host:port", targetStr, portStr+":"+targetStr)
++		services.Add(svc)
+ 	}
+-	if p, err := strconv.ParseUint(targetPort, 10, 16); err != nil || p == 0 {
+-		return 0, "", fmt.Errorf("%q is not a valid port in mapping %q", targetPort, portStr+":"+targetStr)
++	for _, t := range plan.Targets {
++		targets[t.Port] = t.Address
+ 	}
+-	return uint16(port), net.JoinHostPort(host, targetPort), nil
++	return ports, services, targets, plan.Socket, nil
+ }
+ 
+@@ -1999,21 +1869,4 @@ func parsePortTarget(portStr, targetStr string) (uint16, string, error) {
+ const socketPrefix = "unix:"
+ 
+-// parseSocketTarget reports whether s, a serve spec item or a port
+-// mapping's target, names a Unix-domain socket: it starts with "/" or
+-// "unix:". If so, it returns the socket in its canonical "unix:" and
+-// path form, or an error if the path is empty.
+-func parseSocketTarget(s string) (target string, ok bool, _ error) {
+-	path, hasPrefix := strings.CutPrefix(s, socketPrefix)
+-	if !hasPrefix && !strings.HasPrefix(s, "/") {
+-		return "", false, nil
+-	}
+-	if path == "" {
+-		return "", true, fmt.Errorf("%q has no Unix socket path", s)
+-	}
+-	return socketPrefix + path, true, nil
+-}
+-
+-// isSocketTarget reports whether target, as returned by parsePortSet,
+-// is a Unix-domain socket rather than a host:port.
+ func isSocketTarget(target string) bool {
+ 	return strings.HasPrefix(target, socketPrefix)
+@@ -2124,5 +1977,5 @@ func keyPath(name string) string {
+ 		log.Fatal(err)
+ 	}
+-	return filepath.Join(confDir, "tailcat", "keys", name+".private.json")
++	return filepath.Join(confDir, "fibrin", "keys", name+".private.json")
+ }
+ 
+@@ -2158,5 +2011,5 @@ func genKey(args []string) error {
+ 	}
+ 	if *list {
+-		ents, err := os.ReadDir(filepath.Join(confDir, "tailcat", "keys"))
++		ents, err := os.ReadDir(filepath.Join(confDir, "fibrin", "keys"))
+ 		if err != nil && !os.IsNotExist(err) {
+ 			return err
+@@ -2234,4 +2087,5 @@ func genKey(args []string) error {
+ 
+ 	priv := tailcat.NewPrivateKey()
++	priv.Public.Hybrid = !*client
+ 	if !*psk {
+ 		priv.Public.PresharedKey = tailcat.PresharedKey{}
+diff --git a/disco.go b/disco.go
+index 82f6b5f..df69c25 100644
+--- a/disco.go
++++ b/disco.go
+@@ -5,4 +5,5 @@
+ 
+ import (
++	"github.com/tailscale/tailcat/internal/native"
+ 	"go4.org/mem"
+ 	"tailscale.com/types/key"
+@@ -13,17 +14,7 @@
+ // message type and the message payload.
+ 
+-// meowMagic is the 4-byte prefix for all meow DERP packets.
+-// It's distinct from WireGuard message types (1-4) and
+-// disco's "TS💬" magic.
+-var meowMagic = [4]byte{'m', 'e', 'o', 'w'}
+-
+-const (
+-	meowTypePing = 0x01 // client → server
+-	meowTypePong = 0x02 // server → client ("meowed")
+-)
+-
+ // IsMeowPacket reports whether pkt starts with the meow magic prefix.
+ func IsMeowPacket(pkt []byte) bool {
+-	return len(pkt) >= 4 && [4]byte(pkt[:4]) == meowMagic
++	return native.Packet(pkt) != 0
+ }
+ 
+@@ -31,18 +22,10 @@ func IsMeowPacket(pkt []byte) bool {
+ // node public key and disco public key.
+ func EncodeMeowPing(nodeKey key.NodePublic, discoKey key.DiscoPublic) []byte {
+-	b := make([]byte, 0, 4+1+key.NodePublicRawLen+key.DiscoPublicRawLen)
+-	b = append(b, meowMagic[:]...)
+-	b = append(b, meowTypePing)
+-	b = nodeKey.AppendTo(b)
+-	b = discoKey.AppendTo(b)
+-	return b
++	return native.Ping(nodeKey.AppendTo(nil), discoKey.AppendTo(nil))
+ }
+ 
+ // EncodeMeowed encodes a meowed (acknowledgment) packet.
+ func EncodeMeowed() []byte {
+-	b := make([]byte, 0, 4+1)
+-	b = append(b, meowMagic[:]...)
+-	b = append(b, meowTypePong)
+-	return b
++	return native.Pong()
+ }
+ 
+@@ -51,21 +34,14 @@ func EncodeMeowed() []byte {
+ // been verified with IsMeowPacket.
+ func ParseMeowPing(pkt []byte) (nodeKey key.NodePublic, discoKey key.DiscoPublic, ok bool) {
+-	if len(pkt) < 4+1+key.NodePublicRawLen+key.DiscoPublicRawLen {
++	b, ok := native.Hello(pkt)
++	if !ok {
+ 		return nodeKey, discoKey, false
+ 	}
+-	if pkt[4] != meowTypePing {
+-		return nodeKey, discoKey, false
+-	}
+-	discoKey = key.DiscoPublicFromRaw32(mem.B(pkt[5+key.NodePublicRawLen : 5+key.NodePublicRawLen+key.DiscoPublicRawLen]))
+-	if discoKey.IsZero() {
+-		return key.NodePublic{}, key.DiscoPublic{}, false
+-	}
+-	nodeKey = key.NodePublicFromRaw32(mem.B(pkt[5 : 5+key.NodePublicRawLen]))
+-	return nodeKey, discoKey, true
++	return key.NodePublicFromRaw32(mem.B(b[:32])), key.DiscoPublicFromRaw32(mem.B(b[32:64])), true
+ }
+ 
+ // IsMeowedPacket reports whether pkt is a meowed (acknowledgment) packet.
+ func IsMeowedPacket(pkt []byte) bool {
+-	return len(pkt) >= 5 && [4]byte(pkt[:4]) == meowMagic && pkt[4] == meowTypePong
++	return native.Packet(pkt) == 2
+ }
+ 
+@@ -92,9 +68,5 @@ func appendMeowInstance(pkt []byte, id meowInstanceID) []byte {
+ // [ParseMeowPing] accepted, or the zero value if it has none.
+ func parseMeowInstance(pkt []byte) meowInstanceID {
+-	const off = 4 + 1 + key.NodePublicRawLen + key.DiscoPublicRawLen
+-	var id meowInstanceID
+-	if len(pkt) >= off+meowInstanceLen {
+-		copy(id[:], pkt[off:])
+-	}
+-	return id
++	b, _ := native.Hello(pkt)
++	return meowInstanceID(b[64:])
+ }
+diff --git a/internal/capi/api.go b/internal/capi/api.go
+index ba14c5e..1a08191 100644
+--- a/internal/capi/api.go
++++ b/internal/capi/api.go
+@@ -241,5 +241,5 @@ func NewClient(config string) (Handle, error) {
+ 	}
+ 	ci, err := tailcat.ParseAddr(tailcat.Addr(cfg.Address))
+-	if err != nil || ci.ServerDiscoPublic.IsZero() {
++	if err != nil || !ci.Hybrid || ci.ServerDiscoPublic.IsZero() {
+ 		return 0, fmt.Errorf("%w: invalid or unsupported tailcat address", ErrArgument)
+ 	}
+diff --git a/tailcat.go b/tailcat.go
+index 61df81a..956aaf8 100644
+--- a/tailcat.go
++++ b/tailcat.go
+@@ -45,4 +45,5 @@
+ 	"errors"
+ 	"fmt"
++	"github.com/tailscale/tailcat/internal/native"
+ 	"io"
+ 	"log"
+@@ -697,7 +698,6 @@ func (s *Server) startLocked(ctx context.Context) error {
+ 		psk = NewPresharedKey()
+ 	}
+-	if s.Hybrid {
+-		psk = psk.ForHybrid()
+-	}
++	// Every entry point, including the C library, uses the hybrid handshake.
++	psk = psk.ForHybrid()
+ 	reg := s.Region
+ 	if reg == nil {
+@@ -720,5 +720,5 @@ func (s *Server) startLocked(ctx context.Context) error {
+ 
+ 	lb := newLocoBackend(priv, psk)
+-	lb.hybrid = s.Hybrid
++	lb.hybrid = true
+ 	lb.logf = logf
+ 	lb.dm = &tailcfg.DERPMap{}
+@@ -1170,29 +1170,23 @@ func (ci *ConnInfo) Addr() Addr {
+ 	}
+ 	for _, r := range ci.Region {
+-		wr := wireRegionOf(r)
+-
+-		// Remove some fields before encoding to save space. The same
+-		// transforms are undone on the way back.
+-		wr.RegionID = 0
+-		wr.RegionCode = ""
+-		wr.RegionName = ""
+-		for _, n := range wr.Nodes {
+-			n.RegionID = 0
+-			if n.HostName != "" {
+-				n.Name = ""
+-			}
+-		}
+-		w.Region = append(w.Region, wr)
++		w.Region = append(w.Region, wireRegionOf(r))
+ 	}
+ 
+-	x, err := cbor.Marshal(w)
+-	if err != nil {
+-		panic(err)
++	a := native.Address{Node: w.ServerPublic.AppendTo(nil), Hybrid: w.Hybrid, PSK: w.PresharedKey, Region: w.RegionID}
++	if w.ServerDiscoPublic != nil {
++		a.Disco = w.ServerDiscoPublic.AppendTo(nil)
+ 	}
+-	if debugAddr {
+-		log.Printf("tailcat address: %q", x)
+-		log.Printf("tailcat address: %x", x)
++	if len(w.Region) > 0 {
++		data, err := json.Marshal(w.Region)
++		if err != nil {
++			panic(err)
++		}
++		a.Regions = data
+ 	}
+-	return "tc" + Addr(base64.RawURLEncoding.EncodeToString(x))
++	addr, err := native.Encode(a)
++	if err != nil {
++		return ""
++	}
++	return Addr(addr)
+ }
+ 
+@@ -1238,4 +1232,32 @@ func (a Addr) Resolve(ctx context.Context, opts ...any) (Addr, error) {
+ // fields that [ConnInfo.Addr] elides.
+ func parseWire(addr Addr) (*wireConnInfo, error) {
++	a, err := native.Decode(string(addr))
++	if err != nil {
++		if len(addr) <= 65536 {
++			if _, why := parseDiagnostic(addr); why != nil {
++				return nil, why
++			}
++		}
++		return nil, errors.New("invalid tailcat address")
++	}
++	w := &wireConnInfo{RegionID: a.Region, Hybrid: a.Hybrid, PresharedKey: a.PSK}
++	if err := w.ServerPublic.UnmarshalBinary(a.Node); err != nil {
++		return nil, err
++	}
++	if len(a.Disco) > 0 {
++		w.ServerDiscoPublic = new(DiscoPublic)
++		if err := w.ServerDiscoPublic.UnmarshalBinary(a.Disco); err != nil {
++			return nil, err
++		}
++	}
++	if len(a.Regions) > 0 {
++		if err := json.Unmarshal(a.Regions, &w.Region); err != nil {
++			return nil, err
++		}
++	}
++	return w, nil
++}
++
++func parseDiagnostic(addr Addr) (*wireConnInfo, error) {
+ 	rest, ok := strings.CutPrefix(string(addr), "tc")
+ 	if !ok {
+@@ -1259,5 +1281,5 @@ func parseWire(addr Addr) (*wireConnInfo, error) {
+ // JSON form shows just the fields the encoded address actually carries.
+ func ParseAddrRaw(addr Addr) (any, error) {
+-	return parseWire(addr)
++	return parseDiagnostic(addr)
+ }
+ 
+@@ -1303,22 +1325,5 @@ func ParseAddr(addr Addr) (ConnInfo, error) {
+ 		ci.Region = append(ci.Region, wr.derpRegion())
+ 	}
+-	for ri, r := range ci.Region {
+-		if r.RegionID == 0 {
+-			r.RegionID = tailcfg.DERPRegionID(ri + 1)
+-		}
+-		if r.RegionCode == "" {
+-			r.RegionCode = fmt.Sprint(r.RegionID)
+-		}
+-		for _, n := range r.Nodes {
+-			if n.Name == "" {
+-				// Netcheck identifies nodes by Name, so give each a
+-				// unique one.
+-				n.Name = n.HostName
+-			}
+-			if n.RegionID == 0 {
+-				n.RegionID = r.RegionID
+-			}
+-		}
+-	}
++	// Blood restores implicit region IDs, region codes and node names.
+ 	return ci, nil
+ }
+@@ -1873,19 +1878,16 @@ func (b *locoBackend) onMeow(src key.NodePublic, discoPub key.DiscoPublic, inst
+ 	b.mu.Lock()
+ 	defer b.mu.Unlock()
+-	if _, ok := b.clients[src]; ok {
+-		if b.clientInstance[src] != inst {
+-			b.logf("client %v restarted; resetting its path", src.ShortString())
+-			b.clientInstance[src] = inst
+-			b.resetClientPathLocked(src)
+-			go b.advertiseEndpoints(src)
+-		}
++	_, known := b.clients[src]
++	switch native.Admit(known, b.clientInstance[src] != inst, b.allowClient != nil, b.pendingAllow[src]) {
++	case native.Acknowledge:
+ 		return true
+-	}
+-	if b.allowClient != nil {
+-		if b.pendingAllow[src] {
+-			// An earlier meow from src is still waiting on the
+-			// hook. Drop this one; src retries once a second.
+-			return false
+-		}
++	case native.ResetPath:
++		b.clientInstance[src] = inst
++		b.resetClientPathLocked(src)
++		go b.advertiseEndpoints(src)
++		return true
++	case native.Register:
++		// No admission hook.
++	case native.Ask:
+ 		// Ask the hook with b.mu released: it may block, and it may
+ 		// call Server methods that take b.mu. pendingAllow keeps a
+@@ -1900,6 +1902,7 @@ func (b *locoBackend) onMeow(src key.NodePublic, discoPub key.DiscoPublic, inst
+ 			return false
+ 		}
++	default:
++		return false
+ 	}
+-
+ 	// The server is ID 1 and clients are IDs 2, 3, and so on. IDs
+ 	// are never reused: after a removal, len(b.clients)+2 could
+@@ -2129,16 +2132,5 @@ func (b *locoBackend) Status() *ipnstate.Status {
+ 
+ func tcAddrForKey(k key.NodePublic) netip.Addr {
+-	var a [16]byte
+-	r := k.Raw32()
+-	// Use Tailscale's ULA range fd7a:115c:a1e0::/48, filling the
+-	// remaining 80 bits from the node key.
+-	a[0] = 0xfd
+-	a[1] = 0x7a
+-	a[2] = 0x11
+-	a[3] = 0x5c
+-	a[4] = 0xa1
+-	a[5] = 0xe0
+-	copy(a[6:], r[:10])
+-	return netip.AddrFrom16(a)
++	return netip.AddrFrom16(native.PeerIP(k.Raw32()))
+ }
+ 
+@@ -2330,4 +2322,7 @@ func (c *Client) initLocked() error {
+ 		return errors.New("legacy tailcat address lacks a separate disco key; generate a new address with an updated tailcat server")
+ 	}
++	if !ci.Hybrid {
++		return errors.New("Fibrin requires a hybrid ML-KEM-768 address; use tailcat serve --hybrid")
++	}
+ 	lb := newLocoBackend(c.nodeKeyLocked(), ci.PresharedKey)
+ 	cryptorand.Read(lb.meowInstance[:])

@@ -1,0 +1,33 @@
+namespace fibrin
+
+test "ephemeral identities and cancellation tokens are independent" {
+    provide { Transport } {
+        let a = Identity.new()?
+        let b = Identity.new()?
+        assert a.public_key.starts_with("nodekey:")
+        assert a.public_key != b.public_key
+        assert a.preshared_key != b.preshared_key
+        let t = Token.new(-1)?
+        defer t.close()
+        t.cancel()?
+    }
+}
+
+test "bad addresses and unknown config fields are rejected before connecting" {
+    provide { Transport } {
+        assert (try Client.new(ClientConfig { address: "tc%" })) is .Err(.Invalid)
+        assert (try Server.from_json("{\"allow_everyone\":true}")) is .Err(.Invalid)
+        assert (try Client.new(ClientConfig { address: "tcomFwWCCcjS5nKNqAod034nWoJZW0LZqDhhC8U_dKdnDRYQ8uNGFpGQEu" })) is .Err(.Invalid)
+    }
+}
+
+test "retired handles remain closed and invalid keys are refused" {
+    provide { Transport } {
+        let t = Token.new(1000000000)?
+        defer t.close()
+        let s = Server.new(ServerConfig {})?
+        assert (try s.access(t, "bogus", .Allow)) is .Err(.Invalid)
+        s.close()
+        assert (try s.info(t)) is .Err(.Closed)
+    }
+}

@@ -1,0 +1,41 @@
+namespace fibrin
+
+test "compact region with a named relay matches Tailcat CBOR" {
+    let node = Relay { HostName: "relay", Name: "omit", RegionID: 33, DERPPort: 443 }
+    let region_list = [RelayRegion { RegionID: 33, RegionCode: "omit", Nodes: [node] }]
+    let wire: Vec<u8> = [129, 161, 97, 78, 129, 162, 97, 104, 101, 114, 101, 108, 97, 121, 97, 100, 25, 1, 187]
+    assert pack_regions(region_list) == wire
+    let .Some(values) = unpack_regions(wire) else { assert false
+        return }
+    assert values[0].RegionID == 1
+    assert values[0].RegionCode == "1"
+    assert values[0].Nodes[0].Name == "relay"
+    assert values[0].Nodes[0].DERPPort == 443
+}
+
+test "relay attributes and wide array lengths survive encoding" {
+    let nodes: Vec<Relay> = []
+    for i in 0..25 {
+        nodes.push(Relay { Name: "name-$i", IPv4: "127.0.0.1", IPv6: "::1", CertName: "this.is.a.long.certificate.name", STUNPort: -1, InsecureForTests: true })
+    }
+    let wire = pack_regions([RelayRegion { Nodes: nodes }])
+    let .Some(values) = unpack_regions(wire) else { assert false
+        return }
+    assert values[0].Nodes.len() == 25
+    let n = values[0].Nodes[24]
+    assert n.Name == "name-24"
+    assert n.CertName == "this.is.a.long.certificate.name"
+    assert n.IPv6 == "::1"
+    assert n.IPv4 == "127.0.0.1"
+    assert n.STUNPort == -1
+    assert n.InsecureForTests
+}
+
+test "reject duplicate, null, truncated and mistyped relay fields" {
+    assert unpack_regions([129, 162, 97, 105, 1, 97, 105, 2]) is .None
+    assert unpack_regions([129, 161, 97, 78, 129, 246]) is .None
+    assert unpack_regions([129, 161, 97, 78, 129, 161, 97, 104, 98, 97]) is .None
+    assert unpack_regions([129, 161, 97, 78, 129, 161, 97, 100, 245]) is .None
+    assert unpack_regions([129, 161, 97, 99, 97, 255]) is .None
+    assert unpack_regions([129, 160, 0]) is .None
+}

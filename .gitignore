@@ -1,0 +1,15 @@
+.local/
+build/
+*.pem
+*.key
+*.csr
+*.srl
+*.sig
+*.crt
+__pycache__/
+.DS_Store
+sdk/fibrin/lib/
+*.private.json
+*.dylib
+*.a
+*.so

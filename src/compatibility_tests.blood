@@ -1,0 +1,32 @@
+namespace fibrin
+
+test "address lengths and integer transitions match through both codecs" {
+    let node = disco_test_node()
+    let disco = disco_test_key()
+    let regions: Vec<u8> = [129, 161, 97, 78, 129, 161, 97, 104, 97, 120]
+    let ids: Vec<i64> = [std.i64.MIN, -257, -25, -24, -1, 0, 23, 24, 255, 256, 65535, 65536, 4294967296, std.i64.MAX]
+    for id in ids {
+        for hybrid in [true, false] {
+            let text = make_address(node, disco, node, hybrid, id, regions)
+            let .Some(a) = read_address(text) else {
+                assert false
+                return
+            }
+            assert a.r#region == id
+            assert a.regions == regions
+            assert a.disco == disco
+            assert a.node == node
+            assert a.hybrid == hybrid
+            assert a.psk.len() == (if hybrid { 16 } else { 32 })
+            assert make_address(a.node, a.disco, a.psk, a.hybrid, a.r#region, a.regions) == text
+        }
+    }
+}
+
+test "every truncated hybrid address fails before use" {
+    let addr = make_address(disco_test_node(), disco_test_key(), disco_test_node(), true, 302, [])
+    assert addr.len() > 100
+    for i in 0..addr.len() {
+        assert read_address(addr[0..i]) is .None
+    }
+}

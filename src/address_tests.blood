@@ -1,0 +1,54 @@
+namespace fibrin
+
+// Copyright (c) Tailscale Inc & contributors
+// SPDX-License-Identifier: BSD-3-Clause
+// Tailcat wire.go, github.com/tailscale/tailcat revision 755f7077.
+
+fn addr_test_zeros(count: u64) -> Vec<u8> {
+    let bytes: Vec<u8> = []
+    for i in 0..count {
+        bytes.push(0)
+    }
+    bytes
+}
+
+test "Tailcat known node and region 302" {
+    let node: Vec<u8> = [156, 141, 46, 103, 40, 218, 128, 161, 221, 55, 226, 117, 168, 37, 149, 180, 45, 154, 131, 134, 16, 188, 83, 247, 74, 118, 112, 209, 97, 15, 46, 52]
+    assert make_address(node, [], [], false, 302, []) == "tcomFwWCCcjS5nKNqAod034nWoJZW0LZqDhhC8U_dKdnDRYQ8uNGFpGQEu"
+}
+
+test "Tailcat legacy disco and full PSK" {
+    let node = addr_test_zeros(32)
+    let disco = addr_test_zeros(32)
+    let psk = addr_test_zeros(32)
+    let zeros = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    assert make_address(node, disco, psk, false, 0, []) == "tco2FwWCAA${zeros}AGFrWCAA${zeros}AGFxWCAA${zeros}AA"
+}
+
+test "Tailcat hybrid PSK truncation and negative region" {
+    let node = addr_test_zeros(32)
+    let short = addr_test_zeros(16)
+    let full = addr_test_zeros(32)
+    full[31] = 255
+    let zeros = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    let expected = "tcpGFwWCAA${zeros}AGFxUAAAAAAAAAAAAAAAAAAAAABhefVhaSA"
+    assert make_address(node, [], short, true, -1, []) == expected
+    assert make_address(node, [], full, true, -1, []) == expected
+}
+
+test "Tailcat embedded region array is raw CBOR" {
+    let node = addr_test_zeros(32)
+    let regions: Vec<u8> = [129, 1]
+    let zeros = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    assert make_address(node, [], [], false, 0, regions) == "tcomFwWCAA${zeros}AGFygQE"
+}
+
+test "Tailcat rejects invalid key sizes" {
+    let node = addr_test_zeros(32)
+    let wrong = addr_test_zeros(31)
+    let short = addr_test_zeros(16)
+    assert make_address(wrong, [], [], false, 0, []) == ""
+    assert make_address(node, wrong, [], false, 0, []) == ""
+    assert make_address(node, [], short, false, 0, []) == ""
+    assert make_address(node, [], wrong, true, 0, []) == ""
+}

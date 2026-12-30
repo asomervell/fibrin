@@ -1,0 +1,56 @@
+namespace fibrin
+
+// Copyright (c) Tailscale Inc & contributors
+// SPDX-License-Identifier: BSD-3-Clause
+// Port of disco.go and tcAddrForKey from github.com/tailscale/tailcat revision 755f7077.
+
+struct PeerHello {
+    node: Vec<u8>,
+    disco: Vec<u8>,
+    instance: Vec<u8>
+}
+
+fn is_meow(p: [u8]) -> bool {
+    p.len() >= 4 && p[0] == 109 && p[1] == 101 && p[2] == 111 && p[3] == 119
+}
+
+fn meow_ping(node: [u8], disco: [u8]) -> Vec<u8> {
+    if node.len() != 32 || disco.len() != 32 { return [] }
+    let packet: Vec<u8> = [109, 101, 111, 119, 1]
+    for i in 0..32 { packet.push(node[i]) }
+    for i in 0..32 { packet.push(disco[i]) }
+    packet
+}
+
+fn meow_pong() -> Vec<u8> {
+    [109, 101, 111, 119, 2]
+}
+
+fn is_meowed(p: [u8]) -> bool {
+    p.len() >= 5 && is_meow(p) && p[4] == 2
+}
+
+fn read_meow(p: [u8]) -> Option<PeerHello> {
+    if p.len() < 69 || !is_meow(p) || p[4] != 1 { return .None }
+    let node: Vec<u8> = []
+    let disco: Vec<u8> = []
+    let nonzero = false
+    for i in 0..32 {
+        node.push(p[5 + i])
+        disco.push(p[37 + i])
+        if p[37 + i] != 0 { nonzero = true }
+    }
+    if !nonzero { return .None }
+    let instance: Vec<u8> = [0, 0, 0, 0, 0, 0, 0, 0]
+    if p.len() >= 77 {
+        for i in 0..8 { instance[i] = p[69 + i] }
+    }
+    .Some(PeerHello { node: node, disco: disco, instance: instance })
+}
+
+fn peer_ip(node: [u8]) -> Vec<u8> {
+    if node.len() != 32 { return [] }
+    let ip: Vec<u8> = [253, 122, 17, 92, 161, 224]
+    for i in 0..10 { ip.push(node[i]) }
+    ip
+}

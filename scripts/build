@@ -1,0 +1,40 @@
+#!/bin/sh
+# Build the Blood protocol library and link it into the pinned data plane.
+set -eu
+umask 077
+cd "$(dirname "$0")/.."
+root=$PWD
+. "$root/scripts/toolchain"
+blood=${BLOOD:-blood}
+case "$blood" in /*) ;; *) blood=$(command -v "$blood") ;; esac
+mkdir -p build
+(cd src && "$blood" build fibrin --emit staticlib --emit-header "$root/build/fibrin.h" -o "$root/build/libfibrin.a")
+
+mod=github.com/tailscale/tailcat@v0.8.1-0.20261229192500-755f707760ab
+metadata=$(go mod download -json "$mod")
+upstream=$(printf '%s' "$metadata" | python3 -c '
+import json,sys
+m=json.load(sys.stdin)
+if m["Sum"] != "h1:tlyO8b9RaDajvW9FGJaDLzEAUJQYEdrMIWX2j5ujsx0=" or m["GoModSum"] != "h1:t+Z39axhd/usEjyKU1W0xp5fG4muZ4arDjucm6J2qpY=":
+    sys.exit("unexpected Tailcat module checksum")
+print(m["Dir"])')
+# Never patch the module cache or reuse a partially applied tree.
+stage=$(mktemp -d "$root/build/host.XXXXXX")
+trap 'rm -rf "$stage"' EXIT
+cp -R "$upstream/." "$stage/"
+chmod -R u+w "$stage"
+(
+    cd "$stage"
+    if [ "${FIBRIN_BUILD_STOCK:-0}" = 1 ]; then
+        go build -trimpath -tags "$(cat build-tags.txt)" -o "$root/build/stock" ./cmd/tailcat
+    fi
+    GIT_CEILING_DIRECTORIES="$root/build" git apply --no-index "$root/bridge/host.patch"
+    GIT_CEILING_DIRECTORIES="$root/build" git apply --no-index "$root/tests/expectations.patch"
+    grep -q "native.Decode" tailcat.go || exit 1
+    mkdir internal/native
+    cp "$root"/bridge/*.go "$root/build/libfibrin.a" "$root/build/fibrin.h" internal/native/
+    go build -trimpath -tags "$(cat build-tags.txt)" -ldflags "-X 'main.version=fibrin 0.1.0 (Tailcat 755f7077, hybrid ML-KEM-768)'" -o "$root/build/fibrin" ./cmd/tailcat
+)
+rm -rf build/host
+mv "$stage" build/host
+echo "Built build/fibrin"

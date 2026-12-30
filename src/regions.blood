@@ -1,0 +1,186 @@
+namespace fibrin
+
+// Copyright (c) Tailscale Inc & contributors
+// SPDX-License-Identifier: BSD-3-Clause
+// See wire.go and ConnInfo.Addr in Tailcat 755f7077. The field names
+// match the JSON bridge. Only the one-byte field identifiers go on the wire.
+@derive(std.Json)
+struct RelayRegion {
+    RegionID: i64 = 0
+    RegionCode: str = ""
+    RegionName: str = ""
+    Nodes: Vec<Relay> = []
+}
+
+@derive(std.Json)
+struct Relay {
+    Name: str = ""
+    RegionID: i64 = 0
+    HostName: str = ""
+    CertName: str = ""
+    IPv4: str = ""
+    IPv6: str = ""
+    STUNPort: i64 = 0
+    DERPPort: i64 = 0
+    InsecureForTests: bool = false
+}
+
+priv fn count_head(mut out: Vec<u8>, major: u8, count: u64) {
+    let at = out.len()
+    addr_integer(mut out, count.to_i64())
+    out[at] += major
+}
+
+priv fn relay_text(mut out: Vec<u8>, start: u64, key: u8, value: str) {
+    if value.is_empty() { return }
+    out[start] += 1
+    addr_key(mut out, key)
+    count_head(mut out, 96, value.len())
+    for i in 0..value.len() { out.push(value.byte(i)) }
+}
+
+priv fn relay_port(mut out: Vec<u8>, start: u64, key: u8, value: i64) {
+    if value == 0 { return }
+    out[start] += 1
+    addr_key(mut out, key)
+    addr_integer(mut out, value)
+}
+
+priv fn pack_relay(mut out: Vec<u8>, n: Relay) {
+    let start = out.len()
+    out.push(160)
+    if n.HostName.is_empty() { relay_text(mut out, start, 110, n.Name) }
+    relay_text(mut out, start, 104, n.HostName)
+    relay_text(mut out, start, 116, n.CertName)
+    relay_text(mut out, start, 52, n.IPv4)
+    relay_text(mut out, start, 54, n.IPv6)
+    relay_port(mut out, start, 115, n.STUNPort)
+    relay_port(mut out, start, 100, n.DERPPort)
+    if n.InsecureForTests {
+        out[start] += 1
+        addr_key(mut out, 120)
+        out.push(245)
+    }
+}
+
+// The region index substitutes for each repeated ID. Names are recoverable
+// from host names. Upstream drops STUN-only nodes before passing the list.
+fn pack_regions(values: [RelayRegion]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if values.is_empty() { return out }
+    count_head(mut out, 128, values.len())
+    for r in values {
+        if r.Nodes.is_empty() {
+            out.push(160)
+        } else {
+            out.push(161)
+            addr_key(mut out, 78)
+            count_head(mut out, 128, r.Nodes.len())
+            for n in r.Nodes { pack_relay(mut out, n) }
+        }
+    }
+    out
+}
+
+priv fn number(h: WireHead) -> Option<i64> {
+    if h.kind > 1 || h.value > 9223372036854775807 { return .None }
+    if h.kind == 1 { return .Some(-1 - h.value.to_i64()) }
+    .Some(h.value.to_i64())
+}
+
+priv fn field_head(data: [u8], pos: u64, mut seen: Set<u8>) -> Option<(u8, WireHead)> {
+    let .Some(k) = wire_head(data, pos) else { return .None }
+    if k.kind != 3 || k.value != 1 || k.next >= data.len() { return .None }
+    let key = data[k.next]
+    if !seen.insert(key) { return .None }
+    let .Some(h) = wire_head(data, k.next + 1) else { return .None }
+    .Some((key, h))
+}
+
+priv fn field_text(data: [u8], h: WireHead) -> Option<str> {
+    if h.kind != 3 || h.value > data.len() - h.next { return .None }
+    let text = std.text.from_utf8_slice(data[h.next..(h.next + h.value)]) catch { std.Malformed {} => return .None }
+    .Some(text)
+}
+
+priv fn unpack_relay(data: [u8], at: u64) -> Option<(Relay, u64)> {
+    let .Some(map) = wire_head(data, at) else { return .None }
+    if map.kind != 5 || map.value > 9 { return .None }
+    let n = Relay {}
+    let seen: Set<u8> = Set.new()
+    let pos = map.next
+    for i in 0..map.value {
+        let .Some((key, h)) = field_head(data, pos, mut seen) else { return .None }
+        pos = h.next
+        if key == 105 || key == 115 || key == 100 {
+            let .Some(v) = number(h) else { return .None }
+            if key == 105 { n.RegionID = v }
+            if key == 115 { n.STUNPort = v }
+            if key == 100 { n.DERPPort = v }
+        } else if key == 120 {
+            if h.kind != 7 || (h.value != 20 && h.value != 21) { return .None }
+            n.InsecureForTests = h.value == 21
+        } else {
+            let .Some(text) = field_text(data, h) else { return .None }
+            pos += h.value
+            match key {
+                110 => n.Name = text,
+                104 => n.HostName = text,
+                116 => n.CertName = text,
+                52 => n.IPv4 = text,
+                54 => n.IPv6 = text,
+                _ => return .None,
+            }
+        }
+    }
+    if n.Name.is_empty() { n.Name = n.HostName.clone() }
+    .Some((n, pos))
+}
+
+priv fn unpack_region(data: [u8], at: u64, id: i64) -> Option<(RelayRegion, u64)> {
+    let .Some(map) = wire_head(data, at) else { return .None }
+    if map.kind != 5 || map.value > 4 { return .None }
+    let r = RelayRegion {}
+    let seen: Set<u8> = Set.new()
+    let pos = map.next
+    for i in 0..map.value {
+        let .Some((key, h)) = field_head(data, pos, mut seen) else { return .None }
+        pos = h.next
+        if key == 105 {
+            let .Some(v) = number(h) else { return .None }
+            r.RegionID = v
+        } else if key == 99 || key == 109 {
+            let .Some(v) = field_text(data, h) else { return .None }
+            pos += h.value
+            if key == 99 { r.RegionCode = v } else { r.RegionName = v }
+        } else if key == 78 {
+            if h.kind != 4 || h.value > data.len() - pos { return .None }
+            for j in 0..h.value {
+                let .Some((node, end)) = unpack_relay(data, pos) else { return .None }
+                r.Nodes.push(node)
+                pos = end
+            }
+        } else { return .None }
+    }
+    if r.RegionID == 0 { r.RegionID = id }
+    if r.RegionCode.is_empty() { r.RegionCode = "${r.RegionID}" }
+    for j in 0..r.Nodes.len() {
+        if r.Nodes[j].RegionID == 0 { r.Nodes[j].RegionID = r.RegionID }
+    }
+    .Some((r, pos))
+}
+
+fn unpack_regions(data: [u8]) -> Option<Vec<RelayRegion>> {
+    if data.is_empty() { return .Some([]) }
+    let .Some(arr) = wire_head(data, 0) else { return .None }
+    if arr.kind != 4 || arr.value > data.len() - arr.next { return .None }
+    let regions: Vec<RelayRegion> = []
+    let pos = arr.next
+    for i in 0..arr.value {
+        let .Some((r, end)) = unpack_region(data, pos, i.to_i64() + 1) else { return .None }
+        regions.push(r)
+        pos = end
+    }
+    if pos != data.len() { return .None }
+    .Some(regions)
+}

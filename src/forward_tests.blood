@@ -1,0 +1,69 @@
+namespace fibrin
+
+// Copyright (c) Tailscale Inc & contributors
+// SPDX-License-Identifier: BSD-3-Clause
+
+test "forward defaults to the requested tunnel port" {
+    let .Some(f) = parse_forward("127.0.0.1", "80") else {
+        assert false
+        return
+    }
+    assert f.listen == "127.0.0.1:80"
+    assert f.target == ""
+    assert f.port == 80
+}
+
+test "forward remaps ports and brackets IPv6 binds" {
+    let .Some(f) = parse_forward("::1", "8080:80") else {
+        assert false
+        return
+    }
+    assert f.listen == "[::1]:8080"
+    assert f.target == ""
+    assert f.port == 80
+    let .Some(e) = parse_forward("127.0.0.1", "0:65535") else {
+        assert false
+        return
+    }
+    assert e.listen == "127.0.0.1:0"
+    assert e.port == 65535
+}
+
+test "exit node targets retain literal IP and port" {
+    let .Some(v4) = parse_forward("127.0.0.1", "8080:192.0.2.1:80") else {
+        assert false
+        return
+    }
+    assert v4.listen == "127.0.0.1:8080"
+    assert v4.target == "192.0.2.1:80"
+    assert v4.port == 0
+    let .Some(v6) = parse_forward("::1", "0:[::1]:80") else {
+        assert false
+        return
+    }
+    assert v6.listen == "[::1]:0"
+    assert v6.target == "[::1]:80"
+    assert v6.port == 0
+}
+
+test "reject malformed ports and nonliteral exit destinations" {
+    let invalid: Vec<str> = ["", "0", "65536", "-1", "+80", " 80", "80 ", ":80", "80:", "0:0", "65536:80", "80:65536", "80::80", "80:host:80", "80:192.0.2.256:80", "80:192.0.2.1:0", "80:192.0.2.1:80:", "0:::1:80", "0:[::1:80", "0:[:::1]:80", "0:[1::2::3]:80", "0:[::1]: 80", "0:[::1]:65536"]
+    for spec in invalid {
+        assert parse_forward("127.0.0.1", spec) is .None
+    }
+}
+
+test "DNS labels use ASCII letters digits and interior hyphens" {
+    assert dns_error("A-b.example9") == ""
+    assert dns_error("") == "name is empty"
+    assert dns_error("a..b") == "name contains an empty label"
+    assert dns_error("a.") == "name contains an empty label"
+    assert dns_error("-a.b") == "name contains a label beginning or ending with a hyphen"
+    assert dns_error("a.b-") == "name contains a label beginning or ending with a hyphen"
+    assert dns_error("a_b") == "name contains invalid character"
+    assert dns_error("café") == "name contains invalid character"
+    let label = "123456789012345678901234567890123456789012345678901234567890123"
+    assert dns_error(label) == ""
+    assert dns_error("${label}4") == "name contains a label longer than 63 bytes"
+    assert dns_error("$label.$label.$label.$label") == "name is longer than 253 bytes"
+}
