@@ -1,0 +1,63 @@
+namespace fibrin
+
+// Keep logging opt-in. The SDK needs no stdio effect. A bounded queue
+// separates network events from formatting and writing on the CLI thread.
+struct AccessLog {
+    enabled: bool = false
+    messages: Vec<str> = []
+    refused: Set<str> = Set.new()
+    flows: Vec<AccessFlow> = []
+}
+
+struct AccessFlow { id: u64, start: u64, label: str }
+
+fn AccessLog.admission(mut log: AccessLog, key: str, allowed: bool) {
+    if !log.enabled || log.messages.len() >= 256 { return }
+    if allowed { log.messages.push("[peer] allowed key=$key") }
+    else if log.refused.len() < 1024 && log.refused.insert(key.clone()) {
+        log.messages.push("[peer] refused key=$key reason=not-in-allow")
+    }
+}
+
+priv fn service_name(plan: ServeSet, port: u16, tcp: bool) -> str {
+    if port == 22 && tcp {
+        let names: Vec<str> = []
+        for name in ["ssh", "no-auth-ssh", "files"] {
+            if plan.services.contains(name) { names.push(name.clone()) }
+        }
+        if !names.is_empty() { return std.text.join(names, "+") }
+    }
+    if port == perf_port() && plan.services.contains("perf") { return "perf" }
+    if plan.ports.contains(port.to_u64()) { return "forward" }
+    if tcp && plan.services.contains("exec") { return "exec" }
+    if !plan.socket.is_empty() { return "forward" }
+    if plan.services.contains("exit-node") { return "exit-node" }
+    "stdout"
+}
+
+fn Network.report(mut n: Network, plan: ServeSet, incoming: Vec<u64>, now: u64) needs { std.sys.Stdio } {
+    if !n.log.enabled { return }
+    for line in n.log.messages { std.sys.Stdio.eprintln(line) }
+    n.log.messages.clear()
+    let live: Vec<AccessFlow> = []
+    for f in n.log.flows {
+        if n.streams.closed(f.id) { std.sys.Stdio.eprintln("[conn] close ${f.label} duration=${now - f.start}ms") }
+        else { live.push(f.clone()) }
+    }
+    n.log.flows = live
+    for id in incoming {
+        let node = n.streams.node(id)
+        let port = n.streams.port(id)
+        let tcp = n.streams.protocol(id) == .Some(Protocol.Tcp)
+        let proto = if tcp { "tcp" } else { "udp" }
+        let target = if n.streams.destination(id) is .Some(addr) { "dst=${addr.text()} service=exit-node" }
+                     else { "port=$port service=${service_name(plan, port, tcp)}" }
+        let label = "peer=nodekey:${std.enc.hex_str(node)} proto=$proto $target"
+        let via = "derp:${n.link.region_id}"
+        for peer in n.peers {
+            if peer.node == node && peer.direct is .Some(ep) { via = "direct:${ep.text()}" }
+        }
+        std.sys.Stdio.eprintln("[conn] open $label via=$via")
+        n.log.flows.push(AccessFlow { id, start: now, label })
+    }
+}

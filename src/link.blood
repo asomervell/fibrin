@@ -5,6 +5,7 @@ namespace fibrin
 // the WireGuard identity before accepting anything from the data plane.
 struct Link {
     relay: DerpClient
+    retry: RelayRetry = RelayRetry {}
     servers: Vec<DerpServer>
     udp: std.os.Fd
     relay_only: bool
@@ -15,20 +16,20 @@ struct Link {
 }
 
 fn Link.close(move link: Link) needs { std.sys.Net } {
-    let Link { relay, servers, udp, relay_only: _, region_id: _, stun: _, transaction: _, next_stun: _ } = move link
+    let Link { relay, servers, udp, .. } = move link
     relay.close()
     servers.drain_with { move s => s.close() }
     std.sys.Net.close_quiet(move udp)
 }
 
-fn Link.step(mut link: Link) needs { std.sys.Net, std.sys.Random, std.sys.Clock } fails { Error } {
+fn Link.step(mut link: Link, key: [u8; 32], now: u64) needs { std.sys.Net, std.sys.Random, std.sys.Clock } fails { Error } {
+    link.recover(key, now)?
     if link.servers.try_pop() is .Some(s) {
         let ok = try s.turn()
         link.servers.push_linear(move s)
         if ok is .Err(_) { fail .Network }
     }
     if link.stun is .Some(dst) {
-        let now = clock_ms()
         if now >= link.next_stun {
             link.transaction = fresh(12)?
             if (try std.sys.Net.send_to(link.udp, dst, stun_request(link.transaction))) is .Err(_) {
@@ -46,7 +47,7 @@ fn Link.send(mut link: Link, node: [u8], to: Option<std.sys.SocketAddr>, data: [
         if (try std.sys.Net.send_to(link.udp, ep, data)) is .Ok(_) { return }
         if disco_source(data) is .Some(_) { return }
     }
-    link.relay.send(node, data) catch { _ => fail .Network }
+    link.relay_send(node, data)?
 }
 
 fn endpoint_for(n: Relay) -> Option<std.sys.SocketAddr> needs { std.sys.Dns } {

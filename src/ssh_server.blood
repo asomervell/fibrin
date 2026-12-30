@@ -1,0 +1,197 @@
+namespace fibrin
+
+// One RFC 4252 authentication state and one RFC 4254 session per stream.
+struct ServicePolicy {
+    auth: SshAuth = SshAuth {}
+    require_key: bool = false
+    shell: bool = false
+    root: str = ""
+    mode: ShareMode = .ReadOnly
+    argv: Vec<str> = []
+}
+
+struct ServiceFlow {
+    id: u64
+    raw: bool
+    wire: SshTransport
+    ch: ChannelState = ChannelState {}
+    service: bool = false
+    authenticated: bool = false
+    attempts: u64 = 0
+    opened: bool = false
+    started: bool = false
+    env: Vec<str> = []
+    tty: bool = false
+    modes: Vec<u8> = []
+    cols: u16 = 80
+    rows: u16 = 24
+    child: Vec<ProcPipe>
+    files: Vec<SftpServer>
+    status: Option<u32> = .None
+    since: u64
+    closing: u64 = 0
+}
+
+fn ServiceFlow.close(move f: ServiceFlow)
+        needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.ProcSys } {
+    let ServiceFlow { wire, child, files, .. } = move f
+    wire.wipe()
+    child.drain_with { move p => p.close() }
+    files.drain_with { move s => s.close() }
+}
+
+priv fn ServiceFlow.authenticate(mut f: ServiceFlow, policy: ServicePolicy, msg: Vec<u8>)
+        needs { std.sys.Random } fails { Error } {
+    let c = SshCursor { data: msg.clone(), pos: 1 }
+    if !f.service {
+        if msg[0] != 5 || c.text()? != "ssh-userauth" { fail .Denied }
+        c.end()?
+        f.wire.send(ssh_named(6, "ssh-userauth"))?
+        f.service = true
+        return
+    }
+    if msg[0] != 50 || f.attempts >= 16 { fail .Denied }
+    f.attempts += 1
+    let _ = c.text()?
+    if c.text()? != "ssh-connection" { fail .Denied }
+    let method = c.text()?
+    let result: u8 = 0
+    if method == "none" && !policy.require_key {
+        c.end()?
+        result = 2
+    } else if method == "publickey" && policy.require_key {
+        result = policy.auth.verify(f.wire.session_id(), msg)
+    }
+    if result == 2 {
+        f.wire.send([52u8])?
+        f.authenticated = true
+    } else if result == 1 {
+        let ok: Vec<u8> = [60]
+        ok.push_bytes(msg[(c.pos + 1)..])
+        f.wire.send(ok)?
+    } else {
+        let denied = ssh_named(51, if policy.require_key { "publickey" } else { "" })
+        denied.push(0)
+        f.wire.send(denied)?
+    }
+}
+
+priv fn ServiceFlow.open_channel(mut f: ServiceFlow, mut c: SshCursor)
+        needs { std.sys.Random } fails { Error } {
+    let kind = c.text()?
+    if kind != "session" || f.opened {
+        let denied = channel_msg(92, c.word()?)
+        denied.push_u32_be(if f.opened { 4 } else { 1 })
+        ssh_string(mut denied, "")
+        ssh_string(mut denied, "")
+        f.wire.send(denied)?
+        return
+    }
+    f.ch.configure(mut c)?
+    c.end()?
+    let msg = channel_msg(91, f.ch.remote)
+    ssh_window(mut msg)
+    f.wire.send(msg)?
+    f.opened = true
+}
+
+priv fn ServiceFlow.environment(mut f: ServiceFlow, name: str, value: str) -> bool {
+    if name != "TERM" && name != "LANG" && !name.starts_with("LC_") { return false }
+    if name.len() > 64 || value.len() > 1024 || f.env.len() >= 32 { return false }
+    for b in name.chars() {
+        if !(b >= 65 && b <= 90 || b == 95) { return false }
+    }
+    f.env.push("$name=$value")
+    true
+}
+
+priv fn ServiceFlow.terminal(mut f: ServiceFlow, mut c: SshCursor, resize: bool)
+        -> bool needs { std.sys.ProcSys, std.os.Libc } fails { Error } {
+    if resize && !f.tty || !resize && (f.tty || f.started) { return false }
+    if !resize && !f.environment("TERM", c.text()?) { return false }
+    let cols = c.word()?
+    let rows = c.word()?
+    let _ = c.word()?
+    let _ = c.word()?
+    if !resize { f.modes = c.block()? }
+    c.end()?
+    if cols > 65535 || rows > 65535 { return false }
+    if cols > 0 { f.cols = cols.to_u16() }
+    if rows > 0 { f.rows = rows.to_u16() }
+    if f.child.try_pop() is .Some(p) {
+        let r = try p.resize(f.cols, f.rows)
+        f.child.push_linear(move p)
+        if r is .Err(_) { return false }
+    }
+    f.tty = true
+    true
+}
+
+priv fn ServiceFlow.launch(mut f: ServiceFlow, policy: ServicePolicy, cmd: str, home: str)
+        needs { std.sys.Process, std.sys.ProcSys, std.os.Libc, std.sys.Env } fails { Error } {
+    if !policy.argv.is_empty() {
+        if !cmd.is_empty() { f.env.push("SSH_ORIGINAL_COMMAND=$cmd") }
+        let child = proc_open_modes(policy.argv, f.env, f.tty, f.cols, f.rows, f.modes)?
+        f.child.push_linear(move child)
+        return
+    }
+    let shell = std.sys.Env.var("SHELL") ?? "/bin/sh"
+    let user = std.sys.Env.var("USER") ?? ""
+    let path = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
+    for v in ["HOME=$home", "USER=$user", "LOGNAME=$user", "SHELL=$shell", "PATH=$path"] { f.env.push(v.clone()) }
+    let args: Vec<str> = if cmd.is_empty() { [shell.clone(), "-l"] } else { [shell.clone(), "-c", cmd.clone()] }
+    let child = proc_session_modes(args, f.env, f.tty, f.cols, f.rows, home, f.modes)?
+    f.child.push_linear(move child)
+}
+
+priv fn ServiceFlow.request(mut f: ServiceFlow, policy: ServicePolicy, name: str, mut c: SshCursor)
+        -> bool needs { std.sys.Process, std.sys.ProcSys, std.os.Libc, std.sys.Env, std.sys.Fs } fails { Error } {
+    if name == "window-change" { return f.terminal(mut c, true)? }
+    if f.started { return false }
+    if name == "env" {
+        let key = c.text()?
+        let value = c.text()?
+        c.end()?
+        return policy.shell && f.environment(key, value)
+    }
+    if name == "pty-req" { return policy.shell && f.terminal(mut c, false)? }
+    let home = std.sys.Env.var("HOME") ?? "/"
+    if name == "subsystem" {
+        if c.text()? != "sftp" || policy.shell && !policy.argv.is_empty() { return false }
+        c.end()?
+        if policy.root.is_empty() {
+            if !policy.shell { return false }
+            let s = sftp_server("/", .ReadWrite)?
+            errdefer s.close()
+            s.set_cwd(home)?
+            f.files.push_linear(move s)
+        } else {
+            let s = sftp_server(policy.root, policy.mode)?
+            f.files.push_linear(move s)
+        }
+    } else {
+        if !policy.shell || name != "exec" && name != "shell" { return false }
+        let cmd = if name == "exec" { c.text()? } else { "" }
+        c.end()?
+        f.launch(policy, cmd, home)?
+    }
+    f.started = true
+    true
+}
+
+fn ServiceFlow.packet(mut f: ServiceFlow, policy: ServicePolicy, msg: Vec<u8>)
+        needs { std.sys.Process, std.sys.ProcSys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Random } fails { Error } {
+    if msg.is_empty() { fail .Invalid }
+    if msg[0] == 7 { return }
+    if !f.authenticated { return f.authenticate(policy, msg)? }
+    if f.wire.global(msg)? { return }
+    let c = SshCursor { data: msg.clone(), pos: 1 }
+    if msg[0] == 90 { return f.open_channel(mut c)? }
+    if !f.opened || f.ch.closed { fail .Invalid }
+    if f.ch.receive(msg)? { return }
+    if msg[0] != 98 || c.word()? != 0 { fail .Invalid }
+    let name = c.text()?
+    let reply = c.byte()? != 0
+    let ok = f.request(policy, name, mut c) ?? false
+    if reply { f.wire.send(channel_msg(if ok { 99 } else { 100 }, f.ch.remote))? }
+}

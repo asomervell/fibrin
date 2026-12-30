@@ -1,0 +1,111 @@
+namespace fibrin
+
+// Copyright (c) Tailscale Inc & contributors
+// SPDX-License-Identifier: BSD-3-Clause
+// Tailcat 755f7077 cmd/tailcat/{cp,ls}.go. The local client speaks SFTP v3.
+struct ScPath { remote: bool, path: str }
+struct ScArgs {
+    host: str = ""
+    paths: Vec<ScPath> = []
+    recursive: bool = false
+    preserve: bool = false
+    long: bool = false
+    port: str = "22"
+    identity: str = ""
+}
+
+fn sc_remote(arg: str) -> Option<(str, str)> {
+    let .Ok(pair) = try std.text.split_once(arg, ":") else { return .None }
+    if pair.before.len() <= 1 || pair.before.contains("/") || pair.before.contains("\\") { return .None }
+    .Some((pair.before.clone(), pair.after.clone()))
+}
+
+fn sc_leaf(name: str) -> bool {
+    if name.is_empty() || name == "." || name == ".." || name.len() > 255 { return false }
+    for c in name.chars() {
+        if c < 32 || c == 47 || c == 92 || (c >= 127 && c <= 159) { return false }
+    }
+    true
+}
+
+priv fn sc_ssh_port(value: str) -> Option<str> {
+    if serve_port(value) is .Some(n) { return .Some("$n") }
+    if (try std.sys.SocketAddr.parse_ip(value, 22)) is .Ok(ip) { return .Some(ip.text()) }
+    if (try std.sys.SocketAddr.parse(value)) is .Ok(ip) && ip.port() != 0 { return .Some(ip.text()) }
+    .None
+}
+
+priv fn sc_opts(mut cfg: ScArgs, command: str, args: Vec<str>, at: u64) -> Option<u64> {
+    let arg = args[at]
+    let next = at + 1
+    if command == "ls" {
+        if arg != "-l" { return .None }
+        cfg.long = true
+    } else if arg.starts_with("-P") || arg.starts_with("-i") {
+        let value = arg[2..].clone()
+        if value.is_empty() {
+            if next >= args.len() { return .None }
+            value = args[next].clone()
+            next += 1
+        } else if value.starts_with("=") { value = value[1..].clone() }
+        if value.is_empty() { return .None }
+        if arg.starts_with("-P") {
+            let .Some(port) = sc_ssh_port(value) else { return .None }
+            cfg.port = port
+        } else { cfg.identity = value }
+    } else {
+        for c in arg[1..].chars() {
+            if c == 114 { cfg.recursive = true }
+            else if c == 112 { cfg.preserve = true }
+            else { return .None }
+        }
+    }
+    .Some(next)
+}
+
+fn sc_args(command: str, args: Vec<str>) -> Option<ScArgs> {
+    if command != "ls" && command != "cp" { return .None }
+    let cfg = ScArgs {}
+    let i: u64 = 0
+    let opts = true
+    while i < args.len() {
+        let arg = args[i]
+        if arg.is_empty() { return .None }
+        if opts && arg == "--" {
+            opts = false
+        } else if opts && arg.starts_with("-") && arg != "-" {
+            let .Some(next) = sc_opts(mut cfg, command, args, i) else { return .None }
+            i = next
+            continue
+        } else if sc_remote(arg) is .Some((host, path)) {
+            if !cfg.host.is_empty() && cfg.host != host { return .None }
+            cfg.host = host
+            cfg.paths.push(ScPath { remote: true, path: if path.is_empty() { "." } else { path } })
+        } else if command == "ls" {
+            cfg.host = arg.clone()
+            cfg.paths.push(ScPath { remote: true, path: "." })
+        } else {
+            cfg.paths.push(ScPath { remote: false, path: arg.clone() })
+        }
+        i += 1
+    }
+    if command == "ls" && cfg.paths.len() != 1 { return .None }
+    if command == "cp" && cfg.paths.len() < 2 { return .None }
+    if read_address(cfg.host).is_none() && resolve_host(cfg.host).is_none() { return .None }
+    .Some(cfg)
+}
+
+fn copy_address(command: str, args: Vec<str>) -> Option<str> {
+    let .Some(cfg) = sc_args(command, args) else { return .None }
+    .Some(cfg.host)
+}
+
+fn copy_port(command: str, args: Vec<str>) -> Option<str> {
+    let .Some(cfg) = sc_args(command, args) else { return .None }
+    .Some(cfg.port)
+}
+
+fn copy_identity(command: str, args: Vec<str>) -> Option<str> {
+    let .Some(cfg) = sc_args(command, args) else { return .None }
+    .Some(cfg.identity)
+}

@@ -1,0 +1,66 @@
+namespace fibrin
+
+test "QR known format and version information" {
+    assert qr_format(0) == 0x77c4
+    assert qr_format(7) == 0x6976
+    assert qr_version_bits(7) == 0x07c94
+    assert qr_version_bits(40) == 0x28c69
+}
+
+test "QR known Reed Solomon remainder for HELLO WORLD" {
+    // Published version 1-Q example, exercising the same field and generator.
+    let data: Vec<u8> = [32, 91, 11, 120, 209, 114, 220, 77, 67, 64, 236, 17, 236]
+    let expected: Vec<u8> = [168, 72, 22, 82, 217, 54, 156, 0, 46, 15, 180, 122, 16]
+    let parity = qr_remainder(data, qr_generator(13))
+    assert parity.len() == expected.len()
+    for i in 0..expected.len() { assert parity[i] == expected[i] }
+}
+
+test "QR byte mode preserves the exact tc prefix and pads version 1 L" {
+    let data = qr_data("tc", 1)
+    assert data.len() == 19
+    assert data[0] == 0x40
+    assert data[1] == 0x27
+    assert data[2] == 0x46
+    assert data[3] == 0x30
+    assert data[4] == 0xec
+    assert data[5] == 0x11
+    assert data[18] == 0xec
+}
+
+test "QR UTF-8 byte count and payload" {
+    let data = qr_data("é", 1)
+    assert data[0] == 0x40
+    assert data[1] == 0x2c
+    assert data[2] == 0x3a
+    assert data[3] == 0x90
+}
+
+test "QR rejects empty and oversized input and accepts version 40 L capacity" {
+    assert qr_terminal("") == .None
+    let value = "tc"
+    for i in 0..2951 { value.push("a") }
+    assert value.len() == 2953
+    assert qr_terminal(value) != .None
+    value.push("a")
+    assert qr_terminal(value) == .None
+}
+
+test "QR long Tailcat address with embedded regions" {
+    let node: Vec<u8> = []
+    for i in 0..32 { node.push(i.to_u8()) }
+    // CBOR array of 100 maps, each with an integer id and a short name.
+    let regions: Vec<u8> = [152, 100]
+    for i in 0..100 {
+        let entry: Vec<u8> = [162, 97, 105, 24, i.to_u8(), 97, 110, 100, 116, 101, 115, 116]
+        for byte in entry { regions.push(byte) }
+    }
+    let address = make_address(node, [], [], false, 0, regions)
+    assert address.starts_with("tc")
+    assert address.len() >= 1200
+    let rendered = qr_terminal(address) ?? ""
+    assert rendered.contains("█")
+    assert rendered.contains("▀")
+    assert rendered.contains("▄")
+    assert !rendered.contains(address)
+}

@@ -1,0 +1,299 @@
+namespace fibrin
+
+priv fn sf_query(mut s: SftpServer, kind: u8, fields: [u8]) -> Vec<u8>
+        needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+    let data: Vec<u8> = []
+    data.push_u32_be(5 + fields.len().to_u32())
+    data.push(kind)
+    data.push_u32_be(if kind == 1 { 3 } else { 42 })
+    data.push_bytes(fields)
+    assert s.feed(data[0..3])?.is_empty()
+    let answer = s.feed(data[3..])?
+    assert answer.len() >= 9
+    assert std.bytes.load_u32_be(answer, 0).to_u64() + 4 == answer.len()
+    if kind != 1 { assert std.bytes.load_u32_be(answer, 5) == 42 }
+    answer
+}
+
+priv fn sf_field(value: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u32_be(value.len().to_u32())
+    out.push_bytes(value)
+    out
+}
+
+priv fn sf_want(data: [u8], status: u32) {
+    assert data.len() >= 13 && data[4] == 101
+    assert std.bytes.load_u32_be(data, 9) == status
+}
+
+priv fn sf_open_args(name: str, flags: u32) -> Vec<u8> {
+    let body = sf_field(name)
+    body.push_u32_be(flags)
+    body.push_u32_be(0)
+    body
+}
+
+priv fn sf_put(mut s: SftpServer, path: str, contents: str)
+        needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+    let reply = sf_query(mut s, 3, sf_open_args(path, 26))?
+    assert reply[4] == 102
+    let handle = reply.slice(9, reply.len())
+    let body = handle.clone()
+    body.push_u64_be(0)
+    body.push_bytes(sf_field(contents))
+    sf_want(sf_query(mut s, 6, body)?, 0)
+    sf_want(sf_query(mut s, 4, handle)?, 0)
+    sf_want(sf_query(mut s, 4, handle)?, 4)
+}
+
+test "SFTP rooted read-write with malformed attributes, nested paths and symlink boundaries" {
+    provide { std.sys.Host, std.os.Libc } {
+        let t = std.r#test.TempDir.with_prefix("sf-rw")?
+        defer t.close_quiet()
+        let root = std.path.join(t.path(), "root")
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.write_text(std.path.join(t.path(), "secret"), "private")?
+        std.sys.Fs.symlink("../secret", std.path.join(root, "escape"))?
+        std.sys.Fs.symlink("..", std.path.join(root, "parent"))?
+        let s = sftp_server(root, .ReadWrite)?
+        defer s.close()
+        assert sf_query(mut s, 1, [])?[4] == 2
+        sf_put(mut s, "example", "hello")?
+        assert std.sys.Fs.read_text(std.path.join(root, "example"))? == "hello"
+        let cmd = sf_field("example")
+        cmd.push_u32_be(4)
+        sf_want(sf_query(mut s, 9, cmd)?, 5)
+        cmd.push_u32_be(384)
+        sf_want(sf_query(mut s, 9, cmd)?, 0)
+        assert sf_query(mut s, 17, sf_field("/example"))?[4] == 105
+        for path in ["escape", "parent/secret", "../secret"] {
+            assert sf_query(mut s, 3, sf_open_args(path, 1))?[4] == 101
+            assert sf_query(mut s, 3, sf_open_args(path, 26))?[4] == 101
+        }
+        assert std.sys.Fs.read_text(std.path.join(t.path(), "secret"))? == "private"
+    }
+}
+
+priv fn sf_mkdir_args(path: str) -> Vec<u8> {
+    let fields = sf_field(path)
+    fields.push_u32_be(0)
+    fields
+}
+
+test "SFTP read-only sessions can list and read with offsets, but cannot write" {
+    provide { std.sys.Host, std.os.Libc } {
+        let t = std.r#test.TempDir.with_prefix("sf-ro")?
+        defer t.close_quiet()
+        std.sys.write_text(std.path.join(t.path(), "file"), "hello")?
+        std.sys.Fs.symlink("file", std.path.join(t.path(), "alias"))?
+        let s = sftp_server(t.path(), .ReadOnly)?
+        defer s.close()
+        assert sf_query(mut s, 1, [])?[4] == 2
+        let dir = sf_query(mut s, 11, sf_field("."))?
+        assert dir[4] == 102
+        let key = dir.slice(9, dir.len())
+        let names = sf_query(mut s, 12, key)?
+        assert names[4] == 104 && std.bytes.load_u32_be(names, 9) == 2
+        sf_want(sf_query(mut s, 12, key)?, 1)
+        assert sf_query(mut s, 8, key)?[4] == 105
+        sf_want(sf_query(mut s, 4, key)?, 0)
+        let reply = sf_query(mut s, 3, sf_open_args("alias", 1))?
+        assert reply[4] == 102
+        let handle = reply.slice(9, reply.len())
+        assert sf_query(mut s, 8, handle)?[4] == 105
+        let read = handle.clone()
+        read.push_u64_be(2)
+        read.push_u32_be(8)
+        let data = sf_query(mut s, 5, read)?
+        assert data[4] == 103 && data.slice(9, data.len()) == sf_field("llo")
+        let end = handle.clone()
+        end.push_u64_be(5)
+        end.push_u32_be(8)
+        sf_want(sf_query(mut s, 5, end)?, 1)
+        let write = handle.clone()
+        write.push_u64_be(0)
+        sf_add(mut write, "bad")
+        sf_want(sf_query(mut s, 6, write)?, 3)
+        sf_want(sf_query(mut s, 3, sf_open_args("file", 26))?, 3)
+        sf_want(sf_query(mut s, 13, sf_field("file"))?, 3)
+        sf_want(sf_query(mut s, 14, sf_mkdir_args("folder"))?, 3)
+        assert std.sys.Fs.read_text(std.path.join(t.path(), "file"))? == "hello"
+    }
+}
+
+priv fn sf_size(path: str, size: u64) -> Vec<u8> {
+    let fields = sf_field(path)
+    fields.push_u32_be(1)
+    fields.push_u64_be(size)
+    fields
+}
+
+test "SFTP flat drop box hides existing files, conceals chosen names and prevents overwrites" {
+    provide { std.sys.Host, std.os.Libc } {
+        let t = std.r#test.TempDir.with_prefix("sf-flat")?
+        defer t.close_quiet()
+        let original = std.path.join(t.path(), "book.txt")
+        std.sys.write_text(original, "old")?
+        let s = sftp_server(t.path(), .Deposit)?
+        defer s.close()
+        assert sf_query(mut s, 1, [])?[4] == 2
+        assert sf_query(mut s, 17, sf_field("/"))?[4] == 105
+        sf_want(sf_query(mut s, 7, sf_field("book.txt"))?, 2)
+        sf_want(sf_query(mut s, 9, sf_size("book.txt", 0))?, 3)
+        sf_want(sf_query(mut s, 11, sf_field("/"))?, 3)
+        sf_want(sf_query(mut s, 14, sf_mkdir_args("sub"))?, 3)
+        sf_want(sf_query(mut s, 3, sf_open_args("sub/file", 26))?, 3)
+        for flag in [1u32, 2, 11] {
+            sf_want(sf_query(mut s, 3, sf_open_args("book.txt", flag))?, 3)
+        }
+        sf_put(mut s, "book.txt", "first")?
+        let .Some(a) = s.uploads.lookup("book.txt") else { fail Error.Invalid }
+        sf_put(mut s, "book.txt", "second")?
+        let .Some(b) = s.uploads.lookup("book.txt") else { fail Error.Invalid }
+        assert a.path != b.path && b.path.starts_with("book.") && b.path.ends_with(".txt")
+        assert b.path.len() == 40
+        assert sf_query(mut s, 17, sf_field("book.txt"))?[4] == 105
+        sf_want(sf_query(mut s, 17, sf_field(b.path))?, 2)
+        sf_want(sf_query(mut s, 3, sf_open_args("book.txt", 1))?, 3)
+        sf_want(sf_query(mut s, 13, sf_field("book.txt"))?, 3)
+        sf_want(sf_query(mut s, 9, sf_size("book.txt", 2))?, 0)
+        assert std.sys.Fs.read_text(original)? == "old"
+        assert std.sys.Fs.read_text(std.path.join(t.path(), a.path))? == "first"
+        assert std.sys.Fs.read_text(std.path.join(t.path(), b.path))? == "se"
+    }
+}
+
+test "SFTP recursive drop box exposes directories and tracks only this session's uploads" {
+    provide { std.sys.Host, std.os.Libc } {
+        let t = std.r#test.TempDir.with_prefix("sf-dirs")?
+        defer t.close_quiet()
+        let s = sftp_server(t.path(), .DepositTree)?
+        defer s.close()
+        assert sf_query(mut s, 1, [])?[4] == 2
+        sf_want(sf_query(mut s, 14, sf_mkdir_args("/folder"))?, 0)
+        sf_put(mut s, "folder/item", "one")?
+        let other = sftp_server(t.path(), .DepositTree)?
+        defer other.close()
+        assert sf_query(mut other, 1, [])?[4] == 2
+        assert sf_query(mut other, 17, sf_field("/folder"))?[4] == 105
+        sf_want(sf_query(mut other, 7, sf_field("folder/item"))?, 2)
+        sf_want(sf_query(mut other, 9, sf_size("folder/item", 0))?, 3)
+        sf_put(mut other, "/folder/item", "two")?
+        let .Some(u) = other.uploads.lookup("folder/item") else { fail Error.Invalid }
+        assert u.path.starts_with("folder/item.")
+        assert std.sys.Fs.read_text(std.path.join(t.path(), "folder/item"))? == "one"
+        assert std.sys.Fs.read_text(std.path.join(t.path(), u.path))? == "two"
+        let admin = sftp_server(t.path(), .ReadWrite)?
+        defer admin.close()
+        assert sf_query(mut admin, 1, [])?[4] == 2
+        let mv = sf_field("folder/item")
+        sf_add(mut mv, "saved")
+        sf_want(sf_query(mut admin, 18, mv)?, 0)
+        sf_put(mut admin, "folder/item", "replacement")?
+        sf_want(sf_query(mut s, 9, sf_size("folder/item", 0))?, 3)
+        sf_want(sf_query(mut s, 17, sf_field("folder/item"))?, 2)
+        assert std.sys.Fs.read_text(std.path.join(t.path(), "folder/item"))? == "replacement"
+    }
+}
+
+test "SFTP batches pipelined requests, rejects bad frames and enforces a session handle budget" {
+    provide { std.sys.Host, std.os.Libc } {
+        let t = std.r#test.TempDir.with_prefix("sf-packets")?
+        defer t.close_quiet()
+        let s = sftp_server(t.path(), .ReadWrite)?
+        defer s.close()
+        let batch: Vec<u8> = [0, 0, 0, 5, 1, 0, 0, 0, 3, 0, 0, 0, 5, 255, 0, 0, 0, 42]
+        let responses = s.feed(batch)?
+        let split = std.bytes.load_u32_be(responses, 0).to_u64() + 4
+        assert responses[4] == 2 && split < responses.len()
+        sf_want(responses[split..], 8)
+        sf_want(sf_query(mut s, 17, [0, 0, 0, 3, 65, 0, 66])?, 5)
+        sf_want(sf_query(mut s, 17, [0, 0, 0, 1, 255])?, 5)
+        sf_want(sf_query(mut s, 17, [0, 0, 0, 8, 65])?, 5)
+        sf_put(mut s, "item", "untouched")?
+        let bad = sf_open_args("item", 26)
+        bad.push(0)
+        sf_want(sf_query(mut s, 3, bad)?, 5)
+        assert std.sys.Fs.read_text(std.path.join(t.path(), "item"))? == "untouched"
+        for _ in 0..64 { assert sf_query(mut s, 3, sf_open_args("item", 1))?[4] == 102 }
+        sf_want(sf_query(mut s, 3, sf_open_args("item", 1))?, 4)
+        assert (try s.feed([0, 4, 0, 1])) is .Err(.Invalid)
+    }
+}
+
+test "SFTP metadata, append and link extensions work under the session working directory" {
+    provide { std.sys.Host, std.os.Libc } {
+        let t = std.r#test.TempDir.with_prefix("sf-ext")?
+        defer t.close_quiet()
+        let s = sftp_server(t.path(), .ReadWrite)?
+        defer s.close()
+        assert sf_query(mut s, 1, [])?[4] == 2
+        sf_want(sf_query(mut s, 14, sf_mkdir_args("/home"))?, 0)
+        s.set_cwd("/home")?
+        sf_put(mut s, "item", "start")?
+        let reply = sf_query(mut s, 3, sf_open_args("item", 6))?
+        assert reply[4] == 102
+        let handle = reply.slice(9, reply.len())
+        let data = handle.clone()
+        data.push_u64_be(0)
+        sf_add(mut data, "end")
+        sf_want(sf_query(mut s, 6, data)?, 0)
+        let sync = sf_field("fsync@openssh.com")
+        sync.push_bytes(handle)
+        sf_want(sf_query(mut s, 200, sync)?, 0)
+        let path = std.path.join(t.path(), "home/item")
+        assert std.sys.Fs.read_text(path)? == "startend"
+        let attrs = handle.clone()
+        attrs.push_u32_be(15)
+        attrs.push_u64_be(5)
+        attrs.push_u64_be(0)
+        attrs.push_u32_be(384)
+        attrs.push_u32_be(1670000000)
+        attrs.push_u32_be(1670000010)
+        sf_want(sf_query(mut s, 10, attrs)?, 0)
+        sf_want(sf_query(mut s, 4, handle)?, 0)
+        assert std.sys.Fs.read_text(path)? == "start"
+        let info = sf_query(mut s, 17, sf_field("item"))?
+        assert info[4] == 105 && std.bytes.load_u32_be(info, 37) == 1670000010
+        let link = sf_field("item")
+        sf_add(mut link, "link")
+        sf_want(sf_query(mut s, 20, link)?, 0)
+        assert sf_query(mut s, 19, sf_field("link"))?[4] == 104
+        assert sf_query(mut s, 17, sf_field("link"))?[4] == 105
+        sf_want(sf_query(mut s, 13, sf_field("link"))?, 0)
+        let hard = sf_field("hardlink@openssh.com")
+        sf_add(mut hard, "item")
+        sf_add(mut hard, "hard")
+        sf_want(sf_query(mut s, 200, hard)?, 0)
+        let rename = sf_field("posix-rename@openssh.com")
+        sf_add(mut rename, "hard")
+        sf_add(mut rename, "other")
+        sf_want(sf_query(mut s, 200, rename)?, 0)
+        assert std.sys.Fs.read_text(std.path.join(t.path(), "home/other"))? == "start"
+        sf_want(sf_query(mut s, 13, sf_field("item"))?, 0)
+        sf_want(sf_query(mut s, 13, sf_field("other"))?, 0)
+        sf_want(sf_query(mut s, 15, sf_field("/home"))?, 0)
+    }
+}
+
+test "SFTP shell home can follow absolute links while a rooted share refuses them" {
+    provide { std.sys.Host, std.os.Libc } {
+        let t = std.r#test.TempDir.with_prefix("sf-home")?
+        defer t.close_quiet()
+        let file = std.path.join(t.path(), "thing")
+        std.sys.write_text(file, "safe")?
+        std.sys.Fs.symlink(file, std.path.join(t.path(), "absolute"))?
+        std.sys.Fs.symlink("loop", std.path.join(t.path(), "loop"))?
+        let s = sftp_server(t.path(), .ReadOnly)?
+        defer s.close()
+        assert sf_query(mut s, 1, [])?[4] == 2
+        sf_want(sf_query(mut s, 3, sf_open_args("absolute", 1))?, 3)
+        sf_want(sf_query(mut s, 3, sf_open_args("loop", 1))?, 3)
+        let shell = sftp_server("/", .ReadOnly)?
+        defer shell.close()
+        shell.set_cwd(t.path())?
+        assert sf_query(mut shell, 1, [])?[4] == 2
+        assert sf_query(mut shell, 3, sf_open_args("absolute", 1))?[4] == 102
+    }
+}

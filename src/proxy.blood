@@ -53,6 +53,7 @@ priv fn proxy_unix(address: str) -> Proxy needs { std.sys.Net } fails { ProxyErr
 fn proxy_open(plan: ServeSet, port: u16, udp: bool) -> Proxy needs { std.sys.Net, std.sys.Dns } fails { ProxyError } {
     if port == 0 { fail .Denied }
     if !plan.ports.contains(port.to_u64()) {
+        if plan.services.contains("exit-node") && !udp { return proxy_connect(std.sys.SocketAddr.localhost(port), false)? }
         if plan.socket.is_empty() || udp { fail .Denied }
         return proxy_unix(plan.socket)?
     }
@@ -67,6 +68,10 @@ fn proxy_open(plan: ServeSet, port: u16, udp: bool) -> Proxy needs { std.sys.Net
         if addr.port() == 0 { fail .Invalid }
         break
     }
+    proxy_connect(addr, udp)?
+}
+
+fn proxy_connect(addr: std.sys.SocketAddr, udp: bool) -> Proxy needs { std.sys.Net } fails { ProxyError } {
     if udp {
         let bind = if addr.is_v4() { std.sys.SocketAddr.unspecified(0) } else { std.sys.SocketAddr.unspecified_v6(0) }
         let socket = std.sys.bind_udp(bind) catch { _ => fail .Io }

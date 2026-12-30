@@ -1,0 +1,167 @@
+namespace fibrin
+
+priv fn proc_collect(mut p: ProcPipe, data: [u8]) -> ProcOutput
+        needs { std.sys.Process, std.sys.Clock, std.os.Libc, std.sys.ProcSys } fails { Error } {
+    let end = clock_ms() + 5000
+    let result = p.turn(data, true)?
+    while result.status.is_none() && clock_ms() < end {
+        let step = p.turn([], false)?
+        result.out.push_bytes(step.out)
+        result.err.push_bytes(step.err)
+        result.status = step.status
+    }
+    if result.status.is_none() { fail .Timeout }
+    result
+}
+
+test "process adapter preserves binary input and drains before reporting exit" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys } {
+        let p = proc_open(["/bin/cat"], [], false, 0, 0)?
+        defer p.close()
+        let data = Vec.filled<u8>(170001, 255)
+        data[0] = 0
+        let r = proc_collect(mut p, data)?
+        assert r.status == .Some(0) && r.out == data && r.err.is_empty()
+    }
+}
+
+test "process adapter keeps arguments literal and separates stderr" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys } {
+        let script = r#"printf '%s' "$1"; printf '%s' "$LC_TEST" >&2; exit 43"#
+        let p = proc_open(["/bin/sh", "-c", script, "arg", "a * b"], ["LC_TEST=hello"], false, 0, 0)?
+        defer p.close()
+        let r = proc_collect(mut p, [])?
+        assert r.status == .Some(43)
+        assert std.slice.eq(r.out, "a * b")
+        assert std.slice.eq(r.err, "hello")
+    }
+}
+
+test "process adapter applies an explicit working directory and private environment" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys } {
+        let p = proc_session_modes(["/usr/bin/env"], ["LANG=C"], false, 0, 0, "/", [])?
+        defer p.close()
+        let r = proc_collect(mut p, [])?
+        assert r.status == .Some(0)
+        assert std.slice.eq(r.out, "LANG=C\n")
+        let q = proc_session_modes(["/bin/pwd"], [], false, 0, 0, "/", [])?
+        defer q.close()
+        assert std.slice.eq(proc_collect(mut q, [])?.out, "/\n")
+    }
+}
+
+test "process adapter allocates a terminal and forwards size and EOF" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys } {
+        let p = proc_open(["/bin/sh", "-c", "read line; stty size; : </dev/tty || exit 42; cat"], ["TERM=xterm"], true, 80, 24)?
+        defer p.close()
+        p.resize(125, 34)?
+        let r = proc_collect(mut p, "test\n")?
+        assert r.status == .Some(0)
+        assert std.text.from_utf8_slice(r.out)?.contains("34 125")
+        assert r.err.is_empty()
+    }
+}
+
+priv fn proc_rejected(argv: Vec<str>, env: Vec<str>, pty: bool) -> bool
+        needs { std.sys.Process, std.os.Libc, std.sys.ProcSys } {
+    let result = try proc_open(argv, env, pty, 0, 0)
+    if move result is .Ok(p) {
+        p.close()
+        return false
+    }
+    true
+}
+
+test "process adapter rejects empty programs, malformed environment and missing executables" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys } {
+        assert proc_rejected([], [], false)
+        assert proc_rejected([""], [], false)
+        assert proc_rejected(["/bin/cat", "a\0b"], [], false)
+        assert proc_rejected(["/bin/cat"], ["BAD"], true)
+        assert proc_rejected(["/no/such/fibrin/program"], [], false)
+        assert proc_rejected(["/no/such/fibrin/program"], [], true)
+    }
+}
+
+test "process adapter never blocks a turn or leaves a running terminal after close" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys } {
+        for tty in [false, true] {
+            let start = clock_ms()
+            let p = proc_open(["/bin/sleep", "12"], [], tty, 0, 0)?
+            let pid = p.pid
+            let writable = p.writable()
+            let output = try p.turn([], false)
+            p.close()
+            assert writable
+            assert output is .Ok(step) && step.status.is_none()
+            assert clock_ms() - start < 3000
+            if tty {
+                let status = std.sys.SpawnStatus { value: 0 }
+                assert (try std.sys.ProcSys.wait(pid, mut status, std.sys.WNOHANG)) is .Err(_)
+            }
+        }
+    }
+}
+
+test "process adapter honors SSH PTY echo, VEOF and speed requests before spawn" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+        let opts = [53u8, 0, 0, 0, 0, 5, 0, 0, 0, 6, 128, 0, 0, 37, 128, 129, 0, 0, 37, 128, 0]
+        let p = proc_session_modes(["/bin/cat"], [], true, 80, 24, "/", opts)?
+        defer p.close()
+        let r = proc_collect(mut p, "once\n")?
+        assert r.status == .Some(0)
+        assert std.slice.eq(r.out, "once\r\n")
+    }
+}
+
+test "process adapter parses Linux and Darwin terminal formats and rejects truncation" {
+    for linux in [true, false] {
+        let t = std.os.SockValue { bytes: [0u8; 128] }
+        let modes = [53u8, 0, 0, 0, 1, 1, 0, 0, 0, 3, 91, 0, 0, 0, 1, 0]
+        assert proc_parse_modes(mut t, modes, linux)? == 4
+        assert t.load_u32_le(if linux { 12 } else { 24 }) == 8
+        assert t.bytes[if linux { 17u64 } else { 40u64 }] == 3
+        assert t.load_u32_le(if linux { 8 } else { 16 }) == (if linux { 48u32 } else { 768u32 })
+        for i in 1..16 { assert (try proc_parse_modes(mut t, modes[0..i], linux)) is .Err(_) }
+        assert proc_parse_modes(mut t, [170u8], linux)? == 4
+    }
+}
+
+test "process adapter sends Ctrl+C to the terminal foreground process" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+        let command = "trap 'exit 72' INT; echo ready; read line; exit 99"
+        let p = proc_open(["/bin/sh", "-c", command], [], true, 80, 24)?
+        defer p.close()
+        let start = clock_ms()
+        let ready: Vec<u8> = []
+        while ready.len() < 5 && clock_ms() - start < 5000 {
+            let step = p.turn([], false)?
+            ready.push_bytes(step.out)
+            if step.status.is_some() { break }
+        }
+        assert std.text.from_utf8_slice(ready)?.starts_with("ready")
+        // Ctrl+C leaves stdin open. A concurrent EOF could end read first.
+        let r = p.turn([3u8], false)?
+        while r.status.is_none() && clock_ms() - start < 5000 {
+            r = p.turn([], false)?
+        }
+        assert r.status == .Some(72)
+    }
+}
+
+test "process adapter reports stdout EOF while stdin and stderr remain usable" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+        let script = r#"exec 1>&-; read line; printf '%s' "$line" >&2"#
+        let p = proc_open(["/bin/sh", "-c", script], [], false, 0, 0)?
+        defer p.close()
+        let start = clock_ms()
+        while !p.out_eof && clock_ms() - start < 5000 {
+            let step = p.turn([], false)?
+            assert step.status.is_none()
+        }
+        assert p.out_eof && p.writable()
+        let r = proc_collect(mut p, "after-fin\n")?
+        assert r.status == .Some(0) && r.out.is_empty()
+        assert std.slice.eq(r.err, "after-fin")
+    }
+}

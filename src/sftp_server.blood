@@ -1,0 +1,162 @@
+// Copyright (c) Tailscale Inc & contributors
+// SPDX-License-Identifier: BSD-3-Clause
+// Session policy from Tailcat tailcat_sftp.go at 755f7077.
+namespace fibrin
+
+struct SfFile {
+    id: u32
+    fd: std.os.Fd
+    read: bool
+    write: bool
+    append: bool
+}
+
+struct SfDir { id: u32, entries: Vec<Vec<u8>>, pos: u64 = 0, meta: Vec<u8> }
+struct SfUpload { path: str, dev: u64, ino: u64 }
+
+struct SftpServer {
+    root: std.os.DirFd
+    system_root: bool
+    files: Vec<SfFile>
+    dirs: Vec<SfDir> = []
+    uploads: Map<str, SfUpload>
+    cwd: str = ""
+    writable: bool
+    dropbox: bool
+    nested: bool
+    ready: bool = false
+    next: u32 = 0
+    pending: std.bytes.Bytes
+}
+
+@derive(Copy, std.Eq)
+enum ShareMode { ReadOnly, ReadWrite, Deposit, DepositTree }
+
+fn sftp_server(root: str, mode: ShareMode) -> SftpServer
+        needs { std.os.Libc } fails { Error } {
+    if root.is_empty() { fail .Invalid }
+    let dir = std.os.DirFd.open_dir(root) catch { _ => fail .Denied }
+    SftpServer { root: move dir, system_root: root == "/", files: Vec.new_linear<SfFile>(), uploads: Map.new(),
+                 writable: mode == .ReadWrite, dropbox: mode == .Deposit || mode == .DepositTree,
+                 nested: mode == .DepositTree, pending: std.bytes.Bytes.new() }
+}
+
+fn SftpServer.set_cwd(mut s: SftpServer, home: str) fails { Error } {
+    s.cwd = sf_path("", home) catch { _ => fail .Invalid }
+}
+
+fn SfFile.close(move file: SfFile) needs { std.sys.Fs } {
+    let SfFile { fd, .. } = move file
+    std.sys.Fs.close_quiet(move fd)
+}
+
+fn SftpServer.close(move s: SftpServer) needs { std.sys.Fs, std.os.Libc } {
+    let SftpServer { root, files, .. } = move s
+    files.drain_with { move f => f.close() }
+    std.os.DirFd.close_quiet(move root)
+}
+
+fn SftpServer.new_handle(mut s: SftpServer) -> u32 fails { SfError } {
+    if s.files.len_linear() + s.dirs.len() >= 64 || s.next == std.u32.MAX { fail .Failed }
+    s.next += 1
+    s.next
+}
+
+fn sf_handle(id: u32, handle: u32) -> Vec<u8> {
+    let out = sf_packet(102, id)
+    out.push_u32_be(4)
+    out.push_u32_be(handle)
+    out
+}
+
+priv fn SftpServer.drop(mut s: SftpServer, handle: u32) needs { std.sys.Fs } fails { SfError } {
+    for i in 0..s.files.len_linear() {
+        if s.files.view_linear()[i].id != handle { continue }
+        let .Some(file) = s.files.try_remove(i) else { fail .Failed }
+        let SfFile { fd, .. } = move file
+        std.sys.Fs.close(move fd) catch { _ => fail .Failed }
+        return
+    }
+    for i in 0..s.dirs.len() {
+        if s.dirs[i].id == handle {
+            let _ = s.dirs.swap_remove(i) catch { std.NotFound {} => fail .Failed }
+            return
+        }
+    }
+    fail .Failed
+}
+
+priv fn sf_version() -> Vec<u8> {
+    let out = sf_packet(2, 3)
+    for name in ["posix-rename@openssh.com", "hardlink@openssh.com", "fsync@openssh.com"] {
+        sf_add(mut out, name)
+        sf_add(mut out, "1")
+    }
+    out
+}
+
+priv fn SftpServer.dispatch(mut s: SftpServer, kind: u8, id: u32, mut p: SfReader) -> Vec<u8>
+        needs { std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Random } fails { SfError } {
+    match kind {
+        3 => return s.open_file(id, mut p)?,
+        4 => {
+            let key = p.handle()?
+            p.end()?
+            s.drop(key)?
+        },
+        5 | 6 | 8 | 10 => return s.file_op(kind, id, mut p)?,
+        7 | 17 => return s.info(kind, id, mut p)?,
+        11 => return s.open_dir(id, mut p)?,
+        12 => return s.read_dir(id, mut p)?,
+        16 => {
+            let path = sf_path(s.cwd, p.text()?)?
+            p.end()?
+            return sf_name(id, "/$path")
+        },
+        19 => {
+            if s.dropbox { fail .Denied }
+            let path = sf_path(s.cwd, p.text()?)?
+            p.end()?
+            let loc = sf_location(s, path, false)?
+            defer loc.close()
+            return sf_name(id, sf_link(loc.parent, loc.leaf)?)
+        },
+        9 | 13 | 14 | 15 | 18 | 20 => s.modify(kind, mut p)?,
+        200 => match p.text()? {
+            "posix-rename@openssh.com" => s.modify(18, mut p)?,
+            "hardlink@openssh.com" => s.modify(201, mut p)?,
+            "fsync@openssh.com" => return s.file_op(200, id, mut p)?,
+            _ => fail .Unsupported,
+        },
+        _ => fail .Unsupported,
+    }
+    sf_status(id, 0)
+}
+
+fn SftpServer.feed(mut s: SftpServer, data: [u8]) -> Vec<u8>
+        needs { std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Random } fails { Error } {
+    if data.len() > 1048576 || s.pending.len() > 262148 { fail .Limit }
+    s.pending.push_bytes(data)
+    let out: Vec<u8> = []
+    while s.pending.len() >= 4 {
+        let size = std.bytes.load_u32_be(s.pending.view_of(), 0).to_u64()
+        if size < 5 || size > 262144 { fail .Invalid }
+        if size + 4 > s.pending.len() { break }
+        let kind = s.pending.view_of()[4]
+        let id = std.bytes.load_u32_be(s.pending.view_of(), 5)
+        let p = SfReader { data: std.slice.to_vec(s.pending.view_range(9, size + 4)) }
+        s.pending.consume(size + 4)
+        let reply: Vec<u8> = []
+        if !s.ready {
+            if kind != 1 || id < 3 { fail .Invalid }
+            s.ready = true
+            reply = sf_version()
+        } else {
+            reply = s.dispatch(kind, id, mut p) catch { e => sf_failure(id, e) }
+        }
+        if out.len() + reply.len() > 4194304 { fail .Limit }
+        out.push_u32_be(reply.len().to_u32())
+        out.push_bytes(reply)
+    }
+    out
+}

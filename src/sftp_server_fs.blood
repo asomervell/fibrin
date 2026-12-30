@@ -1,0 +1,111 @@
+// Copyright (c) Tailscale Inc & contributors
+// SPDX-License-Identifier: BSD-3-Clause
+// Rooted file semantics from Tailcat tailcat_sftp.go at 755f7077.
+namespace fibrin
+
+struct SfLocation { parent: std.os.DirFd, leaf: str }
+
+fn SfLocation.close(move loc: SfLocation) needs { std.os.Libc } {
+    let SfLocation { parent, .. } = move loc
+    std.os.DirFd.close_quiet(move parent)
+}
+
+fn sf_error(e: std.os.Errno) -> SfError {
+    if e.code == std.os.ENOENT || e.code == std.os.ENOTDIR { return .Missing }
+    if e.code == std.os.EACCES || e.code == std.os.EPERM || e.code == std.os.ELOOP { return .Denied }
+    .Failed
+}
+
+fn sf_path(cwd: str, input: str) -> str fails { SfError } {
+    if input.len() > 4096 || input.contains("\x00") { fail .Bad }
+    let path = if input.starts_with("/") { input.clone() } else { "$cwd/$input" }
+    let parts: Vec<str> = []
+    for name in std.text.split(path, "/") {
+        if name.is_empty() || name == "." { continue }
+        if name == ".." {
+            if parts.is_empty() { fail .Denied }
+            let _ = parts.pop() catch { std.NotFound {} => fail .Denied }
+            continue
+        }
+        if parts.len() >= 256 || name.len() > 255 { fail .Bad }
+        parts.push(name.clone())
+    }
+    let clean = std.text.join(parts, "/")
+    if clean.len() > 4096 { fail .Bad }
+    clean
+}
+
+fn sf_link(dir: std.os.DirFd, leaf: str) -> str needs { std.os.Libc } fails { SfError } {
+    let buf = [0u8; 4096]
+    let n = std.os.readlinkat(dir, leaf, mut buf) catch { e => fail sf_error(e) }
+    if n == 0 || n >= 4096 { fail .Denied }
+    std.text.from_utf8_slice(buf[0..n]) catch { std.Malformed {} => fail .Denied }
+}
+
+// Every hop uses an already open parent. Never give a multi-component name
+// or ".." to an *at call. Even after a concurrent rename, a symlink that
+// replaces a checked entry cannot be followed by the kernel.
+fn sf_location(s: SftpServer, path: str, follow: bool) -> SfLocation
+        needs { std.os.Libc } fails { SfError } {
+    let clean = path.clone()
+    for _ in 0..32 {
+        let parts = std.text.split(clean, "/")
+        let dir = s.root.open_dir_at_nofollow(".") catch { e => fail sf_error(e) }
+        errdefer std.os.DirFd.close_quiet(move dir)
+        if clean.is_empty() { return SfLocation { parent: move dir, leaf: "." } }
+        for i in 0..parts.len() {
+            let name = parts[i]
+            if name.is_empty() || name == "." || name == ".." { fail .Denied }
+            let last = i + 1 == parts.len()
+            if !last || follow {
+                if (try dir.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW)) is .Ok(st) {
+                    if std.sys.stat_meta(st).kind == .Symlink {
+                        let target = sf_link(dir, name)?
+                        if target.starts_with("/") && !s.system_root { fail .Denied }
+                        let before = std.text.join(parts.slice(0, i), "/")
+                        let after = std.text.join(parts.slice(i + 1, parts.len()), "/")
+                        clean = sf_path(before, "$target/$after")?
+                        break
+                    }
+                }
+            }
+            if last { return SfLocation { parent: move dir, leaf: name.clone() } }
+            let next = dir.open_dir_at_nofollow(name) catch { e => fail sf_error(e) }
+            std.os.DirFd.close_quiet(std.mem.replace(mut dir, move next))
+        }
+        std.os.DirFd.close_quiet(move dir)
+    }
+    fail .Denied
+}
+
+fn SfLocation.stat(loc: SfLocation) -> std.sys.CStat needs { std.os.Libc } fails { SfError } {
+    loc.parent.fstatat(loc.leaf, std.os.AT_SYMLINK_NOFOLLOW) catch { e => fail sf_error(e) }
+}
+
+fn sf_unique(path: str) -> str needs { std.sys.Random, std.sys.Clock } fails { SfError } {
+    let nonce = std.sys.Random.bytes(8) catch { _ => fail .Failed }
+    let time = std.time.format_rfc3339(std.sys.Clock.wall())
+    if time.len() < 19 { fail .Failed }
+    let stamp = "${time[0..4]}${time[5..7]}${time[8..10]}${time[11..13]}${time[14..16]}${time[17..19]}"
+    let suffix = ".$stamp.${std.enc.hex_str(nonce)}"
+    if (try std.text.rsplit_once(path, ".")) is .Ok(pair) {
+        if !pair.after.contains("/") { return "${pair.before}$suffix.${pair.after}" }
+    }
+    "$path$suffix"
+}
+
+fn sf_apply(fd: std.os.Fd, a: SfAttrs, writable: bool)
+        needs { std.os.Libc, std.sys.Fs } fails { SfError } {
+    if (a.flags & 1) != 0 && !writable { fail .Denied }
+    // Truncating a file updates mtime. Apply explicit timestamps afterwards.
+    if (a.flags & 1) != 0 { std.sys.Fs.truncate(fd, a.size) catch { _ => fail .Failed } }
+    let raw = fd.borrow().raw_fd()
+    if (a.flags & 4) != 0 { std.os.fchmod(raw, a.mode) catch { e => fail sf_error(e) } }
+    if (a.flags & 8) != 0 {
+        let times = std.os.FileTimes {
+            access: std.os.Timespec { sec: a.atime.to_i64(), nsec: 0 },
+            modified: std.os.Timespec { sec: a.mtime.to_i64(), nsec: 0 },
+        }
+        std.os.futimens(raw, times) catch { e => fail sf_error(e) }
+    }
+}

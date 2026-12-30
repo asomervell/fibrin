@@ -1,0 +1,144 @@
+namespace fibrin
+
+// RFC 9987. Only LIST_IDENTITIES and SIGN_REQUEST are generated locally.
+// The peer never controls an agent frame or receives a forwarding channel.
+priv fn agent_read(fd: std.os.Fd, size: u64, deadline: u64) -> Vec<u8>
+        needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    let rx = std.bytes.Bytes.new()
+    while rx.len() < size {
+        if clock_ms() >= deadline { fail .Timeout }
+        match try std.sys.Net.recv_upto(fd, mut rx, size - rx.len()) {
+            .Ok(n) => if n == 0 { fail .Closed },
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) { fail .Closed }
+                std.sys.Clock.sleep(std.time.millis(1))
+            }
+        }
+    }
+    std.slice.to_vec(rx.view_of())
+}
+
+fn agent_call(fd: std.os.Fd, body: [u8], deadline: u64) -> Vec<u8>
+        needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    let tx = std.bytes.Bytes.new()
+    tx.push_u32_be(body.len().to_u32())
+    tx.push_bytes(body)
+    while !tx.is_empty() {
+        if clock_ms() >= deadline { fail .Timeout }
+        match try std.sys.Net.send_from(fd, tx, 0) {
+            .Ok(n) => {
+                if n == 0 { fail .Closed }
+                tx.consume(n)
+            },
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) { fail .Closed }
+                std.sys.Clock.sleep(std.time.millis(1))
+            }
+        }
+    }
+    let n = std.bytes.load_u32_be(agent_read(fd, 4, deadline)?, 0).to_u64()
+    if n == 0 || n > 262144 { fail .Limit }
+    let reply = agent_read(fd, n, deadline)?
+    if reply[0] == 5 { fail .Denied }
+    reply
+}
+
+fn agent_keys(data: Vec<u8>) -> Vec<Vec<u8>> fails { Error } {
+    let c = SshCursor { data: data.clone() }
+    if c.byte()? != 12 { fail .Invalid }
+    let count = c.word()?.to_u64()
+    if count > 2048 { fail .Limit }
+    let keys: Vec<Vec<u8>> = []
+    for i in 0..count {
+        let blob = c.block()?
+        let _ = c.block()?
+        if keys.len() == 4 || blob.len() > 6144 || keys.contains(blob) { continue }
+        if (try sa_public(blob)) is .Ok(_) { keys.push(blob) }
+    }
+    c.end()?
+    keys
+}
+
+fn agent_login_request(blob: [u8], kind: str, user: str) -> Vec<u8> {
+    let msg = ssh_named(50, user)
+    ssh_string(mut msg, "ssh-connection")
+    ssh_string(mut msg, "publickey")
+    msg.push(1)
+    ssh_string(mut msg, kind)
+    ssh_string(mut msg, blob)
+    msg
+}
+
+fn agent_signed(fd: std.os.Fd, blob: Vec<u8>, session: [u8], user: str, deadline: u64) -> Vec<u8>
+        needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    if session.is_empty() || session.len() > 64 || user.len() > 1024 || user.contains("\0") { fail .Invalid }
+    let key = sa_public(blob)?
+    let rsa = key.kind == "ssh-rsa"
+    let algorithm = if rsa { "rsa-sha2-512" } else { key.kind.clone() }
+    let msg = agent_login_request(blob, algorithm, user)
+    let transcript: Vec<u8> = []
+    ssh_string(mut transcript, session)
+    transcript.push_bytes(msg)
+    let query: Vec<u8> = [13]
+    ssh_string(mut query, blob)
+    ssh_string(mut query, transcript)
+    query.push_u32_be(if rsa { 4 } else { 0 })
+    let c = SshCursor { data: agent_call(fd, query, deadline)? }
+    if c.byte()? != 14 { fail .Invalid }
+    let sig = c.block()?
+    c.end()?
+    if !sa_verify(key, algorithm, transcript, sig)? { fail .Invalid }
+    ssh_string(mut msg, sig)
+    msg
+}
+
+priv fn SshIo.use_agent(mut io: SshIo, user: str, path: str, mut seen: Set<str>) -> bool
+        needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Unix } fails { Error } {
+    let .Ok(fd) = try std.sys.Unix.connect(path) else { return false }
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true) catch { _ => fail .Unavailable }
+    let deadline = clock_ms() + io.timeout
+    let .Ok(response) = try agent_call(fd, [11u8], deadline) else { return false }
+    for blob in agent_keys(response)? {
+        let _ = seen.insert(std.enc.hex_str(blob))
+        let result = try agent_signed(fd, blob, io.wire.session_id(), user, deadline)
+        match result {
+            .Ok(msg) => {
+                match try io.try_signature(msg) {
+                    .Ok(_) => return true,
+                    .Err(e) => if e != .Denied { fail e },
+                }
+            },
+            .Err(e) => if e != .Denied { fail e },
+        }
+    }
+    false
+}
+
+// Called only after the real destination rejected "none" and no -i was
+// supplied. Never consult either identity source for a DNS safety probe.
+fn SshIo.auto_login(mut io: SshIo, user: str)
+        needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Env } fails { Error } {
+    let seen: Set<str> = Set.new()
+    let agent = std.sys.Env.var("SSH_AUTH_SOCK") ?? ""
+    if !agent.is_empty() {
+        provide { std.sys.Unix.Live } {
+            if io.use_agent(user, agent, mut seen)? { return }
+        }
+    }
+    let home = std.sys.Env.var("HOME") ?? ""
+    if !home.starts_with("/") { fail .Denied }
+    for name in ["id_ed25519", "id_ecdsa"] {
+        if seen.len() >= 4 { break }
+        let .Ok(key) = try ssh_identity(std.path.join(home, ".ssh/$name")) else { continue }
+        defer key.wipe()
+        if !seen.insert(std.enc.hex_str(key.public_blob())) { continue }
+        let request = key.request(io.wire.session_id(), user)
+        if request.is_empty() { fail .Invalid }
+        match try io.try_signature(request) {
+            .Ok(_) => return,
+            .Err(e) => if e != .Denied { fail e },
+        }
+    }
+    fail .Denied
+}

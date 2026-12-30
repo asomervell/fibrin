@@ -1,0 +1,377 @@
+namespace fibrin
+
+// QR Model 2, error correction level L. Index zero is unused.
+priv const QR_ECC: [u64; 41] = [
+    0, 7, 10, 15, 20, 26, 18, 20, 24, 30, 18,
+    20, 24, 26, 30, 22, 24, 28, 30, 28, 28,
+    28, 28, 30, 30, 26, 28, 30, 30, 30, 30,
+    30, 30, 30, 30, 30, 30, 30, 30, 30, 30,
+]
+priv const QR_BLOCKS: [u64; 41] = [
+    0, 1, 1, 1, 1, 1, 2, 2, 2, 2, 4,
+    4, 4, 4, 4, 6, 6, 6, 6, 7, 8,
+    8, 9, 9, 10, 12, 12, 12, 13, 14, 15,
+    16, 17, 18, 19, 19, 20, 21, 22, 24, 25,
+]
+
+priv fn qr_raw(v: u64) -> u64 {
+    let bits = (16 * v + 128) * v + 64
+    if v >= 2 {
+        let count = v / 7 + 2
+        bits -= (25 * count - 10) * count - 55
+        if v >= 7 { bits -= 36 }
+    }
+    bits / 8
+}
+
+priv fn qr_capacity(v: u64) -> u64 {
+    qr_raw(v) - QR_ECC[v] * QR_BLOCKS[v]
+}
+
+// Byte mode always leaves four bits for the terminator. The length field
+// grows from eight to sixteen bits at version 10.
+priv fn qr_data(value: str, v: u64) -> Vec<u8> {
+    let bytes = std.bytes.of_str(value)
+    let data: Vec<u8> = []
+    let n = bytes.len()
+    if v < 10 {
+        data.push((64 + n / 16).to_u8())
+    } else {
+        data.push((64 + n / 4096).to_u8())
+        data.push(((n / 16) % 256).to_u8())
+    }
+    let carry = (n % 16) * 16
+    for b in bytes {
+        data.push((carry + b.to_u64() / 16).to_u8())
+        carry = (b.to_u64() % 16) * 16
+    }
+    data.push(carry.to_u8())
+    let pad: u8 = 236
+    while data.len() < qr_capacity(v) {
+        data.push(pad)
+        pad = pad ^ 253
+    }
+    data
+}
+
+priv fn qr_zeros(n: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..n { out.push(0) }
+    out
+}
+
+// GF(256) with primitive polynomial x^8 + x^4 + x^3 + x^2 + 1.
+priv fn qr_mul(a: u8, b: u8) -> u8 {
+    let x = a.to_u64()
+    let y = b.to_u64()
+    let z: u64 = 0
+    for i in 0..8 {
+        if y % 2 == 1 { z = z ^ x }
+        y = y / 2
+        x *= 2
+        if x >= 256 { x = x ^ 285 }
+    }
+    z.to_u8()
+}
+
+priv fn qr_generator(degree: u64) -> Vec<u8> {
+    let g = qr_zeros(degree)
+    g[degree - 1] = 1
+    let root: u8 = 1
+    for i in 0..degree {
+        for j in 0..degree {
+            let coefficient = qr_mul(g[j], root)
+            if j + 1 < degree { coefficient = coefficient ^ g[j + 1] }
+            g[j] = coefficient
+        }
+        root = qr_mul(root, 2)
+    }
+    g
+}
+
+priv fn qr_remainder(data: [u8], generator: [u8]) -> Vec<u8> {
+    let n = generator.len()
+    let rem = qr_zeros(n)
+    for b in data {
+        let factor = b ^ rem[0]
+        for j in 0..n {
+            let next: u8 = 0
+            if j + 1 < n { next = rem[j + 1] }
+            rem[j] = next ^ qr_mul(generator[j], factor)
+        }
+    }
+    rem
+}
+
+// Short blocks precede long blocks. Interleave their data columns first,
+// then the equal-length parity columns.
+priv fn qr_interleave(data: [u8], v: u64) -> Vec<u8> {
+    let blocks = QR_BLOCKS[v]
+    let degree = QR_ECC[v]
+    let generator = qr_generator(degree)
+    let short = data.len() / blocks
+    let short_count = blocks - data.len() % blocks
+    let out = qr_zeros(qr_raw(v))
+    let start: u64 = 0
+    for block in 0..blocks {
+        let size = short
+        if block >= short_count { size += 1 }
+        for j in 0..short { out[j * blocks + block] = data[start + j] }
+        if size > short {
+            out[short * blocks + block - short_count] = data[start + short]
+        }
+        let rem = qr_remainder(data[start..(start + size)], generator)
+        for j in 0..degree { out[data.len() + j * blocks + block] = rem[j] }
+        start += size
+    }
+    out
+}
+
+priv fn qr_format(mask: u64) -> u64 {
+    let info = 8 + mask
+    let rem = info
+    for i in 0..10 {
+        rem *= 2
+        if rem >= 1024 { rem = rem ^ 0x537 }
+    }
+    (info * 1024 + rem) ^ 0x5412
+}
+
+priv fn qr_version_bits(v: u64) -> u64 {
+    let rem = v
+    for i in 0..12 {
+        rem *= 2
+        if rem >= 4096 { rem = rem ^ 0x1f25 }
+    }
+    v * 4096 + rem
+}
+
+// Bit 0 is the colour. Bit 1 reserves a function module against masking.
+priv fn qr_mark(mut grid: [u8], n: u64, x: u64, y: u64, black: bool) {
+    let colour: u8 = 2
+    if black { colour = 3 }
+    grid[y * n + x] = colour
+}
+
+priv fn qr_distance(a: u64, b: u64) -> u64 {
+    if a > b { return a - b }
+    b - a
+}
+
+priv fn qr_pattern(mut grid: [u8], n: u64, cx: u64, cy: u64, finder: bool) {
+    let radius: u64 = 2
+    if finder { radius = 4 }
+    for j in 0..(radius * 2 + 1) {
+        for i in 0..(radius * 2 + 1) {
+            if cx + i < radius || cy + j < radius { continue }
+            let x = cx + i - radius
+            let y = cy + j - radius
+            if x >= n || y >= n { continue }
+            let d = qr_distance(i, radius)
+            let dy = qr_distance(j, radius)
+            if dy > d { d = dy }
+            let black = d != 1
+            if finder { black = d != 2 && d != 4 }
+            qr_mark(mut grid, n, x, y, black)
+        }
+    }
+}
+
+priv fn qr_alignment(mut grid: [u8], n: u64, v: u64) {
+    if v == 1 { return }
+    let count = v / 7 + 2
+    let step = (v * 4 + count * 2 + 1) / (count * 2 - 2) * 2
+    if v == 32 { step = 26 }
+    let positions: Vec<u64> = [6]
+    for i in 1..count { positions.push(n - 7 - (count - 1 - i) * step) }
+    for i in 0..count {
+        for j in 0..count {
+            if i == 0 && (j == 0 || j == count - 1) { continue }
+            if j == 0 && i == count - 1 { continue }
+            qr_pattern(mut grid, n, positions[i], positions[j], false)
+        }
+    }
+}
+
+priv fn qr_write_format(mut grid: [u8], n: u64, mask: u64) {
+    let bits = qr_format(mask)
+    for i in 0..15 {
+        let black = bits % 2 == 1
+        bits = bits / 2
+        if i < 6 { qr_mark(mut grid, n, 8, i, black) }
+        if i == 6 { qr_mark(mut grid, n, 8, 7, black) }
+        if i == 7 { qr_mark(mut grid, n, 8, 8, black) }
+        if i == 8 { qr_mark(mut grid, n, 7, 8, black) }
+        if i >= 9 { qr_mark(mut grid, n, 14 - i, 8, black) }
+        if i < 8 {
+            qr_mark(mut grid, n, n - 1 - i, 8, black)
+        } else {
+            qr_mark(mut grid, n, 8, n - 15 + i, black)
+        }
+    }
+    qr_mark(mut grid, n, 8, n - 8, true)
+}
+
+priv fn qr_functions(mut grid: [u8], n: u64, v: u64) {
+    for i in 0..n {
+        qr_mark(mut grid, n, 6, i, i % 2 == 0)
+        qr_mark(mut grid, n, i, 6, i % 2 == 0)
+    }
+    qr_pattern(mut grid, n, 3, 3, true)
+    qr_pattern(mut grid, n, n - 4, 3, true)
+    qr_pattern(mut grid, n, 3, n - 4, true)
+    qr_alignment(mut grid, n, v)
+    qr_write_format(mut grid, n, 0)
+    if v >= 7 {
+        let bits = qr_version_bits(v)
+        for i in 0..18 {
+            let a = n - 11 + i % 3
+            let b = i / 3
+            qr_mark(mut grid, n, a, b, bits % 2 == 1)
+            qr_mark(mut grid, n, b, a, bits % 2 == 1)
+            bits = bits / 2
+        }
+    }
+}
+
+priv fn qr_place(mut grid: [u8], n: u64, words: [u8]) {
+    let right = n - 1
+    let upward = true
+    let bit: u64 = 0
+    let weights: [u8; 8] = [128, 64, 32, 16, 8, 4, 2, 1]
+    while right > 0 {
+        if right == 6 { right = 5 }
+        for row in 0..n {
+            let y = row
+            if upward { y = n - 1 - row }
+            for offset in 0..2 {
+                let pos = y * n + right - offset
+                if grid[pos] >= 2 { continue }
+                if bit < words.len() * 8 {
+                    grid[pos] = (words[bit / 8] / weights[bit % 8]) % 2
+                }
+                bit += 1
+            }
+        }
+        upward = !upward
+        if right < 2 { break }
+        right -= 2
+    }
+}
+
+priv fn qr_masked(mask: u64, x: u64, y: u64) -> bool {
+    if mask == 0 { return (x + y) % 2 == 0 }
+    if mask == 1 { return y % 2 == 0 }
+    if mask == 2 { return x % 3 == 0 }
+    if mask == 3 { return (x + y) % 3 == 0 }
+    if mask == 4 { return (y / 2 + x / 3) % 2 == 0 }
+    let product = x * y
+    if mask == 5 { return product % 2 + product % 3 == 0 }
+    if mask == 6 { return (product % 2 + product % 3) % 2 == 0 }
+    ((x + y) % 2 + product % 3) % 2 == 0
+}
+
+priv fn qr_apply(mut grid: [u8], n: u64, mask: u64) {
+    for y in 0..n {
+        for x in 0..n {
+            let index = y * n + x
+            let cell = grid[index]
+            if cell < 2 && qr_masked(mask, x, y) { grid[index] = cell ^ 1 }
+        }
+    }
+}
+
+priv fn qr_line_score(grid: [u8], n: u64, start: u64, stride: u64) -> u64 {
+    let score: u64 = 0
+    let last: u8 = 2
+    let run: u64 = 0
+    let window: u64 = 0
+    for i in 0..n {
+        let colour = grid[start + i * stride] % 2
+        if colour == last { run += 1 } else { run = 1 }
+        last = colour
+        if run == 5 { score += 3 }
+        if run > 5 { score += 1 }
+        window = (window * 2 + colour.to_u64()) % 2048
+        if i >= 10 && (window == 0x05d || window == 0x5d0) { score += 40 }
+    }
+    score
+}
+
+priv fn qr_score(grid: [u8], n: u64) -> u64 {
+    let score: u64 = 0
+    let dark: u64 = 0
+    for y in 0..n {
+        score += qr_line_score(grid, n, y * n, 1)
+        score += qr_line_score(grid, n, y, n)
+        for x in 0..n {
+            let p = y * n + x
+            let c = grid[p] % 2
+            dark += c.to_u64()
+            if x > 0 && y > 0 && grid[p - 1] % 2 == c && grid[p - n] % 2 == c && grid[p - n - 1] % 2 == c {
+                score += 3
+            }
+        }
+    }
+    score + qr_distance(dark * 20, n * n * 10) / (n * n) * 10
+}
+
+priv fn qr_matrix(value: str, v: u64) -> Vec<u8> {
+    let n = v * 4 + 17
+    let grid = qr_zeros(n * n)
+    let words = qr_interleave(qr_data(value, v), v)
+    qr_functions(mut grid, n, v)
+    qr_place(mut grid, n, words)
+    let best: u64 = 0
+    let lowest = std.u64.MAX
+    for mask in 0..8 {
+        qr_apply(mut grid, n, mask)
+        qr_write_format(mut grid, n, mask)
+        let score = qr_score(grid, n)
+        if score < lowest {
+            lowest = score
+            best = mask
+        }
+        qr_apply(mut grid, n, mask)
+    }
+    qr_apply(mut grid, n, best)
+    qr_write_format(mut grid, n, best)
+    grid
+}
+
+priv fn qr_pixel(grid: [u8], n: u64, x: u64, y: u64) -> bool {
+    if x < 4 || y < 4 || x >= n + 4 || y >= n + 4 { return false }
+    grid[(y - 4) * n + x - 4] % 2 == 1
+}
+
+// Two square modules per terminal cell, with four white modules on each
+// side. Explicit foreground and background keep the polarity on dark themes.
+fn qr_terminal(value: str) -> Option<str> {
+    if value.is_empty() || value.len() > 2953 { return .None }
+    let v: u64 = 1
+    while v <= 40 {
+        let overhead: u64 = 2
+        if v >= 10 { overhead = 3 }
+        if value.len() + overhead <= qr_capacity(v) { break }
+        v += 1
+    }
+    if v > 40 { return .None }
+    let n = v * 4 + 17
+    let grid = qr_matrix(value, v)
+    let out = ""
+    let y: u64 = 0
+    while y < n + 8 {
+        out.push("\x1b[30;107m")
+        for x in 0..(n + 8) {
+            let top = qr_pixel(grid, n, x, y)
+            let bottom = qr_pixel(grid, n, x, y + 1)
+            if top && bottom { out.push("█") }
+            if top && !bottom { out.push("▀") }
+            if !top && bottom { out.push("▄") }
+            if !top && !bottom { out.push(" ") }
+        }
+        out.push("\x1b[0m\n")
+        y += 2
+    }
+    .Some(out)
+}

@@ -1,0 +1,127 @@
+namespace fibrin
+
+// One retry budget covers both TCP and TLS/DERP. Keep it across a flapping
+// registration until the new connection has stayed up for five seconds.
+@derive(Copy, std.Eq)
+enum RelayPhase { Online, Lost, Waiting, Connecting, Login, Exhausted, Rejected }
+
+@derive(Copy)
+struct RelayRetry {
+    phase: RelayPhase = .Online
+    attempts: u64 = 0
+    expires: u64 = 0
+    next: u64 = 0
+    login: DerpLogin = DerpLogin {}
+}
+
+// Only an external registration is recoverable. A broken in-process
+// relay is still a hard error. No unverified connection reaches Online.
+priv fn Link.lost(mut link: Link, err: DerpError) fails { Error } {
+    if err == .Protocol || err == .Tls {
+        link.retry.phase = .Rejected
+        fail .Handshake
+    }
+    if err == .Random { fail .Random }
+    if !link.servers.is_empty_linear() { fail .Network }
+    link.retry.phase = .Lost
+}
+
+fn Link.relay_packet(mut link: Link) -> Option<DerpPacket> needs { std.sys.Net } fails { Error } {
+    if link.retry.phase == .Rejected { fail .Handshake }
+    if link.retry.phase != .Online { return .None }
+    link.relay.poll() catch { e => {
+        link.lost(e)?
+        return .None
+    } }
+}
+
+fn Link.relay_send(mut link: Link, node: [u8], packet: [u8]) needs { std.sys.Net } fails { Error } {
+    if link.retry.phase == .Rejected { fail .Handshake }
+    // DERP is a packet transport. Never queue or replay old encrypted
+    // datagrams across registrations. TCP and discovery already retransmit.
+    if link.retry.phase != .Online { return }
+    link.relay.send(node, packet) catch { e => link.lost(e)? }
+}
+
+priv fn DerpClient.redial(mut c: DerpClient) -> RelayPhase
+        needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { DerpError } {
+    let seed = derp_random()?
+    let start = std.sys.Net.connect_start(c.endpoint) catch { _ => fail .Io }
+    let phase = RelayPhase.Connecting
+    let fd = match move start {
+        .Connected { fd } => {
+            phase = .Login
+            move fd
+        }
+        .InProgress { fd } => move fd
+    }
+    let hs = c.config.handshake(seed, std.sys.Clock.wall())
+    let next = derp_socket(move fd, .Client(hs))
+    let old = std.mem.replace(mut c.wire, move next)
+    old.close()
+    phase
+}
+
+priv fn RelayRetry.attempt(mut r: RelayRetry, mut c: DerpClient, key: [u8; 32], now: u64)
+        needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { DerpError } {
+    if r.phase == .Waiting {
+        if now < r.next { return }
+        r.attempts += 1
+        r.next = now + 8000
+        r.login = DerpLogin {}
+        r.phase = c.redial()?
+    }
+    if now >= r.next { fail .Timeout }
+    if r.phase == .Connecting {
+        // SO_ERROR alone can report zero before a socket is writable.
+        let connected = proxy_connected(c.wire.fd) catch { _ => fail .Io }
+        if !connected { return }
+        r.phase = .Login
+    }
+    if derp_login(mut c.wire, mut r.login, c.host, key)? {
+        r.phase = .Online
+        r.next = now + 5000
+    }
+}
+
+priv fn RelayRetry.schedule(mut r: RelayRetry, now: u64) fails { Error } {
+    if r.expires == 0 { r.expires = now + 30000 }
+    if now >= r.expires || r.attempts >= 5 {
+        r.phase = .Exhausted
+        fail .Network
+    }
+    let delay: u64 = 0
+    if r.attempts > 0 { delay = 250u64 << (r.attempts - 1) }
+    r.phase = .Waiting
+    r.next = now + delay
+}
+
+fn Link.recover(mut link: Link, key: [u8; 32], now: u64)
+        needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { Error } {
+    if link.retry.phase == .Online {
+        if link.retry.attempts > 0 && now >= link.retry.next { link.retry = RelayRetry {} }
+        return
+    }
+    if link.retry.phase == .Rejected { fail .Handshake }
+    if link.retry.phase == .Exhausted { fail .Network }
+    if link.retry.phase == .Lost { link.retry.schedule(now)? }
+    if now >= link.retry.expires {
+        link.retry.phase = .Exhausted
+        fail .Network
+    }
+    link.retry.attempt(mut link.relay, key, now) catch { e => {
+        link.lost(e)?
+        link.retry.schedule(now)?
+    } }
+}
+
+// A relay outage must not tear down an already authenticated direct path.
+// Stop when its normal freshness or session deadline is reached.
+fn Network.has_direct_path(n: Network, now: u64) -> bool {
+    if n.link.relay_only { return false }
+    for p in n.peers {
+        if p.direct.is_some() && !p.sessions.is_empty() && now < p.last_direct + 12000 &&
+           now < p.established + 180000 { return true }
+    }
+    false
+}

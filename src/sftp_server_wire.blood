@@ -1,0 +1,132 @@
+namespace fibrin
+
+// SFTP v3 (draft-ietf-secsh-filexfer-02), binary fields and status codes.
+// A complete request is parsed before any filesystem mutation.
+@derive(Copy, std.Eq)
+enum SfError { Eof, Missing, Denied, Failed, Exists, Bad, Unsupported }
+
+struct SfReader { data: Vec<u8>, pos: u64 = 0 }
+
+fn SfReader.word(mut p: SfReader) -> u32 fails { SfError } {
+    if p.data.len() - p.pos < 4 { fail .Bad }
+    let value = std.bytes.load_u32_be(p.data, p.pos)
+    p.pos += 4
+    value
+}
+
+fn SfReader.long(mut p: SfReader) -> u64 fails { SfError } {
+    let hi = p.word()?.to_u64()
+    (hi << 32) | p.word()?.to_u64()
+}
+
+fn SfReader.blob(mut p: SfReader) -> Vec<u8> fails { SfError } {
+    let size = p.word()?.to_u64()
+    if size > p.data.len() - p.pos { fail .Bad }
+    let start = p.pos
+    p.pos += size
+    p.data.slice(start, p.pos)
+}
+
+fn SfReader.text(mut p: SfReader) -> str fails { SfError } {
+    let raw = p.blob()?
+    if raw.len() > 4096 || raw.contains(0) { fail .Bad }
+    std.text.from_utf8(raw) catch { std.Malformed {} => fail .Bad }
+}
+
+fn SfReader.handle(mut p: SfReader) -> u32 fails { SfError } {
+    if p.word()? != 4 { fail .Bad }
+    p.word()?
+}
+
+fn SfReader.end(p: SfReader) fails { SfError } {
+    if p.data.len() != p.pos { fail .Bad }
+}
+
+@derive(Copy)
+struct SfAttrs {
+    flags: u32 = 0
+    size: u64 = 0
+    mode: u32 = 0
+    atime: u32 = 0
+    mtime: u32 = 0
+}
+
+fn SfReader.attrs(mut p: SfReader) -> SfAttrs fails { SfError } {
+    let a = SfAttrs { flags: p.word()? }
+    if (a.flags & 0x7ffffff0) != 0 { fail .Bad }
+    if (a.flags & 1) != 0 {
+        a.size = p.long()?
+        if a.size > 0x7fffffffffffffff { fail .Bad }
+    }
+    if (a.flags & 2) != 0 { let _ = p.long()? }
+    if (a.flags & 4) != 0 { a.mode = p.word()? & 511 }
+    if (a.flags & 8) != 0 {
+        a.atime = p.word()?
+        a.mtime = p.word()?
+    }
+    if (a.flags & 0x80000000) != 0 {
+        let count = p.word()?.to_u64()
+        if count > 128 { fail .Bad }
+        for _ in 0..count {
+            let _ = p.blob()?
+            let _ = p.blob()?
+        }
+    }
+    p.end()?
+    a
+}
+
+fn sf_packet(kind: u8, id: u32) -> Vec<u8> {
+    let out: Vec<u8> = [kind]
+    out.push_u32_be(id)
+    out
+}
+
+fn sf_add(mut out: Vec<u8>, bytes: [u8]) {
+    out.push_u32_be(bytes.len().to_u32())
+    out.push_bytes(bytes)
+}
+
+fn sf_status(id: u32, status: u32) -> Vec<u8> {
+    let out = sf_packet(101, id)
+    out.push_u32_be(status)
+    let msg = match status {
+        0 => "OK", 1 => "EOF", 2 => "No such file", 3 => "Permission denied",
+        5 => "Bad message", 8 => "Operation unsupported", _ => "Failure",
+    }
+    sf_add(mut out, msg)
+    sf_add(mut out, "")
+    out
+}
+
+fn sf_failure(id: u32, e: SfError) -> Vec<u8> {
+    let status: u32 = match e {
+        .Eof => 1, .Missing => 2, .Denied => 3, .Failed | .Exists => 4, .Bad => 5, .Unsupported => 8,
+    }
+    sf_status(id, status)
+}
+
+fn sf_name(id: u32, value: str) -> Vec<u8> {
+    let out = sf_packet(104, id)
+    out.push_u32_be(1)
+    sf_add(mut out, value)
+    sf_add(mut out, value)
+    out.push_u32_be(0)
+    out
+}
+
+priv fn sf_seconds(sec: i64) -> u32 {
+    if sec <= 0 { return 0 }
+    if sec > 4294967295 { return 4294967295 }
+    sec.to_u32()
+}
+
+fn sf_meta(mut out: Vec<u8>, st: std.sys.CStat) {
+    out.push_u32_be(15)
+    out.push_u64_be(std.num.max(0i64, std.sys.stat_size(st)).to_u64())
+    out.push_u32_be(std.sys.stat_uid(st))
+    out.push_u32_be(std.sys.stat_gid(st))
+    out.push_u32_be(std.sys.stat_mode(st).to_u32())
+    out.push_u32_be(sf_seconds(std.sys.stat_atime(st).sec))
+    out.push_u32_be(sf_seconds(std.sys.stat_mtime(st).sec))
+}

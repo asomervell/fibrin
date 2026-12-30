@@ -1,0 +1,200 @@
+namespace fibrin
+
+// A separate peer on a real loopback TLS relay emulates an external
+// registration. Nothing is bound to a non-loopback address in these tests.
+priv fn reconnect_link(mut s: DerpServer, key: [u8; 32]) -> Link
+        needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { DerpError } {
+    let relay = s.register(key)?
+    errdefer relay.close()
+    let udp = std.sys.bind_udp(std.sys.SocketAddr.localhost(0)) catch { _ => fail .Io }
+    Link { relay, servers: Vec.new_linear<DerpServer>(), udp, relay_only: false }
+}
+
+priv fn disconnect_peer(mut s: DerpServer) needs { std.sys.Net } fails { DerpError } {
+    let .Some(peer) = s.peers.try_pop() else { fail .Closed }
+    let DerpPeer { wire, .. } = move peer
+    wire.close()
+}
+
+priv fn observe_loss(mut link: Link) needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    let deadline = clock_ms() + 2000
+    while link.retry.phase == .Online && clock_ms() < deadline {
+        let _ = link.relay_packet()?
+    }
+    assert link.retry.phase == .Lost
+}
+
+test "DERP reconnect preserves direct UDP and authenticates the same client after loss" {
+    provide { std.sys.Host } {
+        let s = derp_start(0)?
+        defer s.close()
+        let key = derp_random()?
+        defer std.mem.volatile_zero(mut key)
+        let link = reconnect_link(mut s, key)?
+        defer link.close()
+        disconnect_peer(mut s)?
+        observe_loss(mut link)?
+        let dest = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move dest)
+        let endpoint = std.sys.SocketAddr.localhost(std.sys.Net.local_port(dest)?)
+        let other = derp_random()?
+        let node = std.crypto.x25519_public(other)
+        link.send(node, .None, "discarded")?
+        link.send(node, .Some(endpoint), "direct")?
+        proxy_wait(dest, std.sys.Interest.of(.Readable))?
+        let packet = std.bytes.Bytes.new()
+        let _ = std.sys.Net.recv_from(dest, mut packet, 100)?
+        assert std.slice.eq(packet.view_of(), "direct")
+        let deadline = clock_ms() + 4000
+        while clock_ms() < deadline && link.retry.phase != .Online {
+            link.step(key, clock_ms())?
+            s.turn()?
+        }
+        assert link.retry.phase == .Online
+        assert s.peers.len_linear() == 1
+        let receiver = s.register(other)?
+        defer receiver.close()
+        link.send(node, .None, "authenticated")?
+        let delivered = false
+        while clock_ms() < deadline {
+            s.turn()?
+            if receiver.poll()? is .Some(msg) {
+                assert std.slice.eq(msg.source, std.crypto.x25519_public(key))
+                assert std.slice.eq(msg.data, "authenticated")
+                delivered = true
+                break
+            }
+        }
+        assert delivered
+    }
+}
+
+test "DERP reconnect rejects a different pinned relay certificate" {
+    provide { std.sys.Host } {
+        let s = derp_start(0)?
+        defer s.close()
+        let other = derp_start(0)?
+        defer other.close()
+        let key = derp_random()?
+        defer std.mem.volatile_zero(mut key)
+        let link = reconnect_link(mut s, key)?
+        defer link.close()
+        disconnect_peer(mut s)?
+        observe_loss(mut link)?
+        link.relay.endpoint = std.sys.SocketAddr.localhost(other.port)
+        let deadline = clock_ms() + 4000
+        let rejected = false
+        while clock_ms() < deadline {
+            if (try link.step(key, clock_ms())) is .Err(.Handshake) {
+                rejected = true
+                break
+            }
+            other.turn()?
+        }
+        assert rejected && link.retry.phase == .Rejected
+        assert (try link.step(key, clock_ms())) is .Err(.Handshake)
+        assert (try link.send(std.crypto.x25519_public(key), .None, "never")) is .Err(.Handshake)
+    }
+}
+
+test "DERP reconnect bounds attempts and elapsed time on a stalled TLS handshake" {
+    provide { std.sys.Host } {
+        let s = derp_start(0)?
+        defer s.close()
+        let key = derp_random()?
+        defer std.mem.volatile_zero(mut key)
+        let link = reconnect_link(mut s, key)?
+        defer link.close()
+        disconnect_peer(mut s)?
+        observe_loss(mut link)?
+        link.step(key, 1000)?
+        assert link.retry.attempts == 1
+        link.step(key, 9001)?
+        assert link.retry.phase == .Waiting
+        link.step(key, 9100)?
+        assert link.retry.attempts == 1
+        link.step(key, 9400)?
+        assert link.retry.attempts == 2
+        assert (try link.step(key, 31001)) is .Err(.Network)
+        assert link.retry.phase == .Exhausted
+    }
+}
+
+test "DERP reconnect keeps the existing network allowlist across a dropped registration" {
+    provide { std.sys.Host } {
+        let cfg = Config { key: derp_random()?, local_relay: true, relay_only: true, allow: ["none"] }
+        defer std.mem.volatile_zero(mut cfg.key)
+        let n = Network.open(cfg)?
+        defer n.close()
+        let .Some(s) = n.link.servers.try_pop() else { fail Error.Network }
+        defer s.close()
+        disconnect_peer(mut s)?
+        observe_loss(mut n.link)?
+        let deadline = clock_ms() + 4000
+        while clock_ms() < deadline && n.link.retry.phase != .Online {
+            let _ = n.turn()?
+            s.turn()?
+        }
+        assert n.link.retry.phase == .Online
+        let sender = local_identity(derp_random()?, n.local.psk, true)?
+        defer sender.wipe()
+        let client = s.register(sender.key)?
+        defer client.close()
+        let hello = meow_ping(sender.node, std.crypto.x25519_public(sender.disco))
+        hello.push_bytes(sender.instance)
+        n.log.enabled = true
+        client.send(n.local.node, hello)?
+        while clock_ms() < deadline && n.log.messages.is_empty() {
+            s.turn()?
+            let _ = n.turn()?
+        }
+        assert !n.log.messages.is_empty() && n.peers.is_empty()
+        n.set_access("nodekey:${std.enc.hex_str(sender.node)}", .Grant)
+        client.send(n.local.node, hello)?
+        while clock_ms() < deadline && n.peers.is_empty() {
+            s.turn()?
+            let _ = n.turn()?
+        }
+        assert n.peers.len() == 1 && std.slice.eq(n.peers[0].node, sender.node)
+    }
+}
+
+test "DERP reconnect stops a flapping registration and keeps a live direct session usable" {
+    provide { std.sys.Host } {
+        let cfg = Config { key: derp_random()?, local_relay: true }
+        defer std.mem.volatile_zero(mut cfg.key)
+        let n = Network.open(cfg)?
+        defer n.close()
+        let .Some(s) = n.link.servers.try_pop() else { fail Error.Network }
+        defer s.close()
+        disconnect_peer(mut s)?
+        observe_loss(mut n.link)?
+        let dest = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move dest)
+        let endpoint = std.sys.SocketAddr.localhost(std.sys.Net.local_port(dest)?)
+        let now = clock_ms()
+        let remote = local_identity(derp_random()?, n.local.psk, true)?
+        defer remote.wipe()
+        let client = Peer { node: std.slice.to_vec(n.local.node), disco: std.crypto.x25519_public(n.local.disco) }
+        defer client.forget()
+        let node = std.slice.to_vec(remote.node)
+        n.peers.push(Peer { node: node.clone(), disco: std.crypto.x25519_public(remote.disco),
+                            discovered: true, direct: .Some(endpoint), last_direct: now })
+        let init = client.start(remote, now)?
+        let reply = n.peers[0].handshake(n.local, init, now)? ?? fail Error.Handshake
+        let confirm = client.handshake(remote, reply, now)? ?? fail Error.Handshake
+        let _ = n.peers[0].decode(n.local, confirm, now)
+        let id = n.streams.dial(node, .Udp, 1234, now) ?? fail Error.Network
+        assert n.streams.send(id, "after loss")
+        n.link.retry.attempts = 5
+        let _ = n.turn()?
+        assert n.link.retry.phase == .Exhausted
+        proxy_wait(dest, std.sys.Interest.of(.Readable))?
+        let packet = std.bytes.Bytes.new()
+        let _ = std.sys.Net.recv_from(dest, mut packet, 2048)?
+        let ip = client.decode(remote, packet.view_of(), now) ?? fail Error.Handshake
+        assert std.slice.eq(ip.payload, "after loss")
+        n.peers[0].direct = .None
+        assert (try n.turn()) is .Err(.Network)
+    }
+}

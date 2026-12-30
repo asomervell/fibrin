@@ -1,0 +1,29 @@
+namespace fibrin
+
+// Copyright (c) Tailscale Inc & contributors
+// SPDX-License-Identifier: BSD-3-Clause
+// Tailcat 755f7077 Client.DialTCP, Client.DialUDP and server forwarding.
+// WireGuard carries only IPv6. The well-known NAT64 prefix maps IPv4 hosts.
+priv const EXIT_PREFIX: [u8; 12] = [0, 100, 255, 155, 0, 0, 0, 0, 0, 0, 0, 0]
+
+fn exit_ip(addr: std.sys.SocketAddr) -> Vec<u8> {
+    match addr.ip() {
+        .V4(ip) => {
+            let raw = std.slice.to_vec(EXIT_PREFIX)
+            raw.push_bytes(ip.octets())
+            raw
+        }
+        .V6(ip) => std.slice.to_vec(ip.octets())
+    }
+}
+
+fn exit_addr(raw: [u8], port: u16) -> Option<std.sys.SocketAddr> {
+    if raw.len() != 16 || port == 0 { return .None }
+    if std.slice.eq(raw[0..12], EXIT_PREFIX) {
+        let ip = std.sys.Ipv4Addr.from_octets([raw[12], raw[13], raw[14], raw[15]])
+        return .Some(std.sys.SocketAddr.v4(ip, port))
+    }
+    let octets = [0u8; 16]
+    let _ = std.slice.copy_bytes(mut octets, raw)
+    .Some(std.sys.SocketAddr.v6(std.sys.Ipv6Addr.from_octets(octets), port))
+}

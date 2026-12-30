@@ -1,0 +1,115 @@
+namespace fibrin
+
+// Copyright (c) Tailscale Inc & contributors
+// SPDX-License-Identifier: BSD-3-Clause
+// Tailcat 755f7077 cmd/tailcat/ssh_authorized_keys.go, tailcat_ssh_keys.go.
+// Authentication transcript and PK_OK probe follow RFC 4252 §7.
+struct SshAuth {
+    priv keys: Set<str> = Set.new()
+}
+
+fn sa_put(mut out: Vec<u8>, data: [u8]) {
+    out.push_u32_be(data.len().to_u32())
+    out.push_bytes(data)
+}
+
+fn sa_next(data: [u8], mut pos: u64) -> Vec<u8> fails { Error } {
+    if pos > data.len() || data.len() - pos < 4 { fail .Invalid }
+    let n = std.bytes.load_u32_be(data, pos).to_u64()
+    pos += 4
+    if n > data.len() - pos { fail .Invalid }
+    let start = pos
+    pos += n
+    std.slice.to_vec(data[start..pos])
+}
+
+fn sa_text(data: [u8], mut pos: u64) -> str fails { Error } {
+    std.text.from_utf8(sa_next(data, mut pos)?) catch { _ => fail .Invalid }
+}
+
+priv fn sa_github(name: str) -> str needs { http.Client } fails { Error } {
+    if name.is_empty() || name.len() > 39 || name.starts_with("-") || name.ends_with("-") { fail .Invalid }
+    for c in name.chars() {
+        if c == 45 || c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122 { continue }
+        fail .Invalid
+    }
+    let req = http.ClientRequest.get("https://github.com/$name.keys")
+        .with_timeout(http.ClientTimeout { total_ms: 10000 })
+        .with_max_response_bytes(1048576)
+    let request = req.with_header("User-Agent", "tailcat") catch { _ => fail .Invalid }
+    let res = http.Client.execute(request) catch { _ => fail .Network }
+    if res.status != 200 || res.body.len() > 1048576 { fail .Network }
+    std.text.from_utf8_slice(res.body) catch { _ => fail .Invalid }
+}
+
+priv fn sa_source(spec: str) -> str needs { std.sys.Fs, http.Client } fails { Error } {
+    if spec.is_empty() { fail .Invalid }
+    if (try std.text.strip_suffix(spec, "@github")) is .Ok(user) { return sa_github(user)? }
+    if (try std.sys.Fs.read_regular_bounded(spec, 1048576)) is .Ok(data) {
+        return data.to_str() catch { _ => fail .Invalid }
+    }
+    if spec.starts_with("ssh-") || spec.starts_with("ecdsa-") || spec.starts_with("sk-") { return spec.clone() }
+    fail .Invalid
+}
+
+priv fn sa_add_source(mut auth: SshAuth, text: str) fails { Error } {
+    let found = false
+    for line in std.text.lines(text) {
+        let entry = std.text.trim(line)
+        if entry.is_empty() || entry.starts_with("#") { continue }
+        // Options cannot safely be ignored, even when the key itself is valid.
+        let fields = std.text.split_whitespace(entry)
+        if fields.len() < 2 || fields[1].len() > 8192 { fail .Invalid }
+        let blob = std.enc.base64_decode_vec(fields[1], .Standard) catch { _ => fail .Invalid }
+        let key = sa_public(blob)?
+        if key.kind != fields[0] { fail .Invalid }
+        let _ = auth.keys.insert(std.enc.hex_str(blob))
+        found = true
+    }
+    if !found { fail .Invalid }
+}
+
+fn ssh_auth_load(spec: str) -> SshAuth
+        needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns }
+        fails { Error } {
+    let auth = SshAuth {}
+    let policy = http.ClientFetchConfig { allow_http: false, allow_private_ips: false }
+    provide { http.DnsLookup, http.ClientFetch(policy) } {
+        for source in std.text.split(spec, ",") {
+            sa_add_source(mut auth, sa_source(std.text.trim(source))?)?
+        }
+    }
+    if auth.keys.is_empty() { fail .Invalid }
+    auth
+}
+
+priv fn sa_authenticate(auth: SshAuth, session: [u8], data: [u8]) -> u8 fails { Error } {
+    if data.is_empty() || data[0] != 50 || data.len() > 65536 || session.is_empty() || session.len() > 64 { return 0 }
+    let pos: u64 = 1
+    let user = sa_text(data, mut pos)?
+    if user.len() > 1024 || user.contains("\0") { return 0 }
+    if sa_text(data, mut pos)? != "ssh-connection" || sa_text(data, mut pos)? != "publickey" { return 0 }
+    if pos >= data.len() || data[pos] > 1 { return 0 }
+    let signed = data[pos] == 1
+    pos += 1
+    let algorithm = sa_text(data, mut pos)?
+    let blob = sa_next(data, mut pos)?
+    if blob.len() > 6144 || !auth.keys.contains(std.enc.hex_str(blob)) { return 0 }
+    let key = sa_public(blob)?
+    if key.kind == "ssh-rsa" {
+        if algorithm != "rsa-sha2-512" && algorithm != "rsa-sha2-256" { return 0 }
+    } else if key.kind != algorithm { return 0 }
+    if !signed { return if pos == data.len() { 1 } else { 0 } }
+    let transcript: Vec<u8> = []
+    sa_put(mut transcript, session)
+    transcript.push_bytes(data[0..pos])
+    let signature = sa_next(data, mut pos)?
+    if pos != data.len() || !sa_verify(key, algorithm, transcript, signature)? { return 0 }
+    2
+}
+
+// A probe result of 1 is only permission to return SSH_MSG_USERAUTH_PK_OK.
+// Only a valid signature over this connection's session ID returns 2.
+fn SshAuth.verify(auth: SshAuth, session_id: [u8], payload: [u8]) -> u8 {
+    sa_authenticate(auth, session_id, payload) ?? 0
+}

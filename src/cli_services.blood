@@ -1,0 +1,59 @@
+namespace fibrin
+
+fn cli_policy(c: Cli, mut plan: ServeSet) -> ServicePolicy fails { Error } {
+    let auth = plan.services.contains("ssh")
+    let open = plan.services.contains("no-auth-ssh")
+    let p = ServicePolicy { require_key: auth, shell: auth || open, argv: c.argv.clone() }
+    if auth && open || auth == c.authorized.is_empty() { fail .Invalid }
+    if plan.services.contains("exec") && c.argv.is_empty() { fail .Invalid }
+    if !c.argv.is_empty() && !p.shell {
+        if !plan.socket.is_empty() { fail .Invalid }
+        if !plan.services.contains("exec") { plan.services.push("exec") }
+    }
+    if !c.files.is_empty() || plan.services.contains("files") {
+        if p.shell && !c.argv.is_empty() { fail .Invalid }
+        if !plan.services.contains("files") { plan.services.push("files") }
+        p.root = if c.files.is_empty() { "." } else { c.files.clone() }
+        for suffix in [":ro", ":rw", ":wo", ":wo+"] {
+            if !p.root.ends_with(suffix) { continue }
+            p.root = p.root[0..(p.root.len() - suffix.len())].clone()
+            p.mode = match suffix {
+                ":rw" => .ReadWrite,
+                ":wo" => .Deposit,
+                ":wo+" => .DepositTree,
+                _ => .ReadOnly,
+            }
+            break
+        }
+        if p.root.is_empty() { p.root = "." }
+    }
+    p
+}
+
+fn cli_dial(mut n: Network, c: Cli, protocol: Protocol) -> Option<u64> needs { std.sys.Random, std.sys.Clock } {
+    let remote = n.remote()
+    if c.destination is .Some(addr) { return n.streams.dial_to(remote, protocol, addr, clock_ms()) }
+    n.streams.dial(remote, protocol, c.port, clock_ms())
+}
+
+priv fn browser_url(addr: std.sys.SocketAddr) -> str {
+    let ip = addr.ip().text()
+    if ip == "0.0.0.0" || ip == "::" { return "http://127.0.0.1:${addr.port()}/" }
+    "http://${addr.text()}/"
+}
+
+fn open_listener(addr: std.sys.SocketAddr) needs { std.sys.Process, std.sys.Stdio } {
+    let url = browser_url(addr)
+    std.sys.Stdio.eprintln("# Opening $url")
+    let cmd = std.sys.command(if std.os.target() == .MacOs { "/usr/bin/open" } else { "xdg-open" })
+    std.sys.arg(mut cmd, url)
+    let _ = std.sys.Process.run(cmd) catch { _ => { std.sys.Stdio.eprintln("Unable to open browser. Forwarding continues at $url")
+        return } }
+}
+
+test "browser uses the bound port and substitutes loopback for a wildcard listener" {
+    let addr = std.sys.SocketAddr.unspecified(3912)
+    assert browser_url(addr) == "http://127.0.0.1:3912/"
+    assert browser_url(std.sys.SocketAddr.localhost_v6(8123)) == "http://[::1]:8123/"
+    provide { std.sys.Process.Test, std.sys.Stdio.Capture } { open_listener(addr) }
+}

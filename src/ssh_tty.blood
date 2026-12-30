@@ -1,0 +1,50 @@
+namespace fibrin
+
+// Query stdin directly. A redirected pipe or file must keep its byte stream.
+fn ssh_has_tty() -> bool needs { std.sys.Tty } {
+    let stdin = std.os.from_raw(0)
+    defer { let _ = std.os.into_raw(move stdin) }
+    (try std.sys.Tty.winsize(stdin)) is .Ok(_)
+}
+
+fn ssh_tty_size(fd: std.os.Fd) -> std.sys.Winsize needs { std.sys.Tty } fails { Error } {
+    let size = std.sys.Tty.winsize(fd) catch { _ => fail .Unavailable }
+    if size.cols == 0 { size.cols = 80 }
+    if size.rows == 0 { size.rows = 24 }
+    size
+}
+
+fn ssh_tty_name() -> str needs { std.sys.Env } {
+    let term = std.sys.Env.var("TERM") ?? ""
+    if term.is_empty() || term.len() > 128 { return "xterm-256color" }
+    for b in std.bytes.of_str(term) {
+        if b < 33 || b > 126 { return "xterm-256color" }
+    }
+    term
+}
+
+fn ssh_tty_dimensions(mut request: Vec<u8>, size: std.sys.Winsize) {
+    request.push_u32_be(size.cols.to_u32())
+    request.push_u32_be(size.rows.to_u32())
+    request.push_u32_be(size.x_pixels.to_u32())
+    request.push_u32_be(size.y_pixels.to_u32())
+}
+
+fn ssh_tty_change(remote: u32, previous: std.sys.Winsize, current: std.sys.Winsize) -> Option<Vec<u8>> {
+    if previous == current { return .None }
+    let msg = ssh_request(remote, "window-change", false)
+    ssh_tty_dimensions(mut msg, current)
+    .Some(msg)
+}
+
+test "SSH TTY resize sends changed dimensions only and requires no reply" {
+    let first = std.sys.Winsize { cols: 80, rows: 24, x_pixels: 0, y_pixels: 0 }
+    let second = std.sys.Winsize { cols: 157, rows: 45, x_pixels: 1707, y_pixels: 699 }
+    assert ssh_tty_change(9, first, first).is_none()
+    let c = SshCursor { data: ssh_tty_change(9, first, second) ?? [] }
+    assert c.byte()? == 98 && c.word()? == 9
+    assert c.text()? == "window-change" && c.byte()? == 0
+    assert c.word()? == 157 && c.word()? == 45
+    assert c.word()? == 1707 && c.word()? == 699
+    c.end()?
+}

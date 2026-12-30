@@ -1,0 +1,167 @@
+namespace fibrin
+
+// Tailcat 755f7077 tailcat_ssh.go and tailcat_exec.go, BSD-3-Clause.
+// One owner keeps the child and all pipes until both output streams drain.
+struct ProcOutput {
+    out: Vec<u8> = []
+    err: Vec<u8> = []
+    status: Option<u32> = .None
+}
+
+struct ProcPipe {
+    pipes: Vec<std.sys.IoChild>
+    masters: Vec<std.os.Fd>
+    pid: i32 = 0
+    input: std.bytes.Bytes
+    veof: u8 = 4
+    ending: bool = false
+    closed: bool = false
+    out_eof: bool = false
+    err_eof: bool = false
+    exit: Option<u32> = .None
+}
+
+priv fn proc_check(argv: Vec<str>, env: Vec<str>, cwd: str) fails { Error } {
+    if argv.is_empty() || argv[0].is_empty() || cwd.contains("\0") { fail .Invalid }
+    for arg in argv { if arg.contains("\0") { fail .Invalid } }
+    for entry in env {
+        let .Ok(parts) = try std.text.split_once(entry, "=") else { fail .Invalid }
+        if parts.before.is_empty() || entry.contains("\0") { fail .Invalid }
+    }
+}
+
+// Fixed server commands inherit the environment. Explicit entries override
+// values in the parent. The caller constructs or validates all entries.
+fn proc_open(argv: Vec<str>, env: Vec<str>, terminal: bool, cols: u16, rows: u16) -> ProcPipe
+        needs { std.sys.Process, std.os.Libc, std.sys.ProcSys } fails { Error } {
+    proc_open_modes(argv, env, terminal, cols, rows, [])?
+}
+
+fn proc_open_modes(argv: Vec<str>, env: Vec<str>, terminal: bool, cols: u16, rows: u16, modes: [u8]) -> ProcPipe
+        needs { std.sys.Process, std.os.Libc, std.sys.ProcSys } fails { Error } {
+    if !std.sys.allows_native_spawn() { fail .Denied }
+    proc_check(argv, env, "")?
+    let entries = std.sys.inherited_env()
+    for pair in env {
+        let .Ok(field) = try std.text.split_once(pair, "=") else { fail .Invalid }
+        let prefix = "${field.before}="
+        entries.retain { item => !item.starts_with(prefix) }
+        entries.push(pair.clone())
+    }
+    proc_session_modes(argv, entries, terminal, cols, rows, "", modes)?
+}
+
+// Login sessions supply a minimal environment and the user's home directory.
+fn proc_session_modes(argv: Vec<str>, env: Vec<str>, terminal: bool, cols: u16, rows: u16, cwd: str, modes: [u8]) -> ProcPipe
+        needs { std.sys.Process, std.os.Libc, std.sys.ProcSys } fails { Error } {
+    if !std.sys.allows_native_spawn() { fail .Denied }
+    proc_check(argv, env, cwd)?
+    let p = ProcPipe { pipes: Vec.new_linear<std.sys.IoChild>(), masters: Vec.new_linear<std.os.Fd>(),
+                       input: std.bytes.Bytes.new() }
+    errdefer p.close()
+    if terminal {
+        let (master, pid, veof) = proc_pty(argv, env, cols, rows, cwd, modes)?
+        p.veof = veof
+        p.masters.push_linear(move master)
+        p.pid = pid
+        p.err_eof = true
+    } else {
+        let cmd = std.sys.argv_command(argv)
+        cmd.env = .Some(env.clone())
+        cmd.cwd = cwd.clone()
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch { _ => fail .Unavailable }
+        p.pipes.push_linear(move child)
+    }
+    p
+}
+
+priv fn proc_status(status: std.sys.Exit) -> u32 {
+    match status {
+        .Code(code) => code.to_u32(),
+        .Signal(number) => 128 + number.to_u32(),
+        .Unknown => 1,
+    }
+}
+
+priv fn proc_read(mut child: std.sys.IoChild, err: bool, mut eof: bool) -> Vec<u8> fails { Error } {
+    if eof { return [] }
+    let bytes = std.bytes.Bytes.new()
+    let result = if err { try child.read_stderr_within(mut bytes, 0) }
+                 else { try child.read_stdout_within(mut bytes, 0) }
+    match result {
+        .Ok(n) => eof = n == 0,
+        .Err(e) => {
+            if !(e.kind is .TimedOut | .WouldBlock) { fail .Closed }
+        }
+    }
+    std.bytes.Bytes.into_vec(move bytes)
+}
+
+priv fn ProcPipe.step(mut p: ProcPipe, mut child: std.sys.IoChild) -> ProcOutput
+        needs { std.sys.Process, std.os.Libc, std.sys.ProcSys } fails { Error } {
+    if !p.closed && !p.input.is_empty() {
+        match try child.write_some(p.input.view_of()) {
+            .Ok(n) => p.input.consume(n),
+            .Err(e) => {
+                if e.kind is .BrokenPipe {
+                    p.input.clear()
+                    p.ending = true
+                } else if !(e.kind is .WouldBlock) { fail .Closed }
+            }
+        }
+    }
+    if p.ending && p.input.is_empty() && !p.closed {
+        child.close_stdin()
+        p.closed = true
+    }
+    let out = proc_read(mut child, false, mut p.out_eof)?
+    let err = proc_read(mut child, true, mut p.err_eof)?
+    if p.out_eof && p.err_eof {
+        let status = child.try_wait() catch { _ => fail .Closed }
+        if status is .Some(s) { p.exit = .Some(proc_status(s)) }
+    }
+    ProcOutput { out, err, status: p.exit }
+}
+
+fn ProcPipe.writable(p: ProcPipe) -> bool {
+    !p.closed && !p.ending && p.exit.is_none() && p.input.len() < 1048576
+}
+
+fn ProcPipe.turn(mut p: ProcPipe, data: [u8], eof: bool) -> ProcOutput
+        needs { std.sys.Process, std.os.Libc, std.sys.ProcSys } fails { Error } {
+    if p.exit.is_some() && p.out_eof { return ProcOutput { status: p.exit } }
+    if !p.ending && !p.closed {
+        if data.len() > 4194304 - p.input.len() { fail .Limit }
+        p.input.push_bytes(data)
+        if eof {
+            p.ending = true
+            // Canonical mode can require two VEOFs for an unterminated line.
+            if !p.masters.is_empty_linear() { p.input.push_bytes([p.veof, p.veof]) }
+        }
+    }
+    let result = if p.pipes.try_pop() is .Some(child) {
+        let r = try p.step(mut child)
+        p.pipes.push_linear(move child)
+        r
+    } else if p.masters.try_pop() is .Some(fd) {
+        let r = try proc_terminal(mut p, fd)
+        p.masters.push_linear(move fd)
+        r
+    } else { fail .Closed }
+    match result {
+        .Ok(output) => output,
+        .Err(e) => fail e,
+    }
+}
+
+fn ProcPipe.resize(mut p: ProcPipe, cols: u16, rows: u16)
+        needs { std.os.Libc } fails { Error } {
+    if p.masters.is_empty_linear() || p.exit.is_some() { fail .Invalid }
+    proc_size(p.masters.view_linear()[0], cols, rows)?
+}
+
+fn ProcPipe.close(move p: ProcPipe) needs { std.sys.Process, std.os.Libc, std.sys.ProcSys } {
+    let ProcPipe { pipes, masters, pid, .. } = move p
+    pipes.drain_with { move c => c.abort() }
+    masters.drain_with { move fd => proc_end_terminal(move fd, pid) }
+}

@@ -1,0 +1,143 @@
+namespace fibrin
+
+// OpenSSH PROTOCOL.key. Accept a single unencrypted Ed25519 or ECDSA key.
+// Never retain the private-key file or the serialized private block.
+struct SshIdentity {
+    priv seed: [u8; 32] = [0; 32]
+    priv wide: [u8; 48] = [0; 48]
+    priv kind: str = ""
+    priv blob: Vec<u8> = []
+}
+
+fn SshIdentity.wipe(mut id: SshIdentity) {
+    std.mem.volatile_zero(mut id.seed)
+    std.mem.volatile_zero(mut id.wide)
+    id.blob.clear()
+}
+
+priv fn sa_ec_identity(key: SaPublic, blob: Vec<u8>, secret: [u8]) -> SshIdentity fails { Error } {
+    if key.kind != "ecdsa-sha2-nistp256" && key.kind != "ecdsa-sha2-nistp384" { fail .Unavailable }
+    if secret.is_empty() || secret[0] >= 128 { fail .Invalid }
+    let skip: u64 = if secret[0] == 0 { 1 } else { 0 }
+    if skip == 1 && (secret.len() == 1 || secret[1] < 128) { fail .Invalid }
+    let size = secret.len() - skip
+    let point = std.bytes.Bytes.new()
+    let id = SshIdentity { blob: blob.clone(), kind: key.kind.clone() }
+    errdefer id.wipe()
+    if key.kind == "ecdsa-sha2-nistp256" {
+        if size > 32 { fail .Invalid }
+        for i in 0..size { id.seed[32 - size + i] = secret[skip + i] }
+        if !tls.p256_scalar_valid(id.seed) { fail .Invalid }
+        tls.p256_public(id.seed, mut point)
+    } else {
+        if size > 48 { fail .Invalid }
+        for i in 0..size { id.wide[48 - size + i] = secret[skip + i] }
+        if !tls.p384_scalar_valid(id.wide) { fail .Invalid }
+        tls.p384_public(id.wide, mut point)
+    }
+    if !std.crypto.ct_eq(point.view_of(), key.point) { fail .Invalid }
+    id
+}
+
+priv fn sa_identity_block(data: [u8], blob: Vec<u8>) -> SshIdentity fails { Error } {
+    if data.len() < 8 || data.len() % 8 != 0 || !std.crypto.ct_eq(data[0..4], data[4..8]) { fail .Invalid }
+    let key = sa_public(blob)?
+    if !std.bytes.starts_with(data[8..], blob) { fail .Invalid }
+    let pos: u64 = 8 + blob.len()
+    let secret = sa_next(data, mut pos)?
+    defer secret.zeroize()
+    let _ = sa_next(data, mut pos)?
+    if data.len() - pos > 8 { fail .Invalid }
+    for i in pos..data.len() { if data[i].to_u64() != i - pos + 1 { fail .Invalid } }
+    if key.kind != "ssh-ed25519" { return sa_ec_identity(key, blob, secret)? }
+    if secret.len() != 64 || !std.crypto.ct_eq(secret[32..], key.point) { fail .Invalid }
+    if !std.crypto.ct_eq(std.crypto.ed25519_public_slice(secret[0..32]), key.point) { fail .Invalid }
+    SshIdentity { seed: as_key(secret[0..32]), blob: blob.clone(), kind: key.kind }
+}
+
+fn sa_decode_identity(raw: [u8]) -> SshIdentity fails { Error } {
+    if raw.len() < 15 || !std.bytes.starts_with(raw, "openssh-key-v1") || raw[14] != 0 { fail .Invalid }
+    let pos: u64 = 15
+    if sa_text(raw, mut pos)? != "none" || sa_text(raw, mut pos)? != "none" { fail .Unavailable }
+    if !sa_next(raw, mut pos)?.is_empty() { fail .Invalid }
+    if raw.len() - pos < 4 || std.bytes.load_u32_be(raw, pos) != 1 { fail .Invalid }
+    pos += 4
+    let blob = sa_next(raw, mut pos)?
+    let block = sa_next(raw, mut pos)?
+    defer block.zeroize()
+    if pos != raw.len() { fail .Invalid }
+    sa_identity_block(block, blob)?
+}
+
+priv fn sa_unarmor(data: [u8]) -> Vec<u8> fails { Error } {
+    let begin = "-----BEGIN OPENSSH PRIVATE KEY-----"
+    let end = "-----END OPENSSH PRIVATE KEY-----"
+    let n = data.len()
+    while n > 0 && (data[n-1] == 10 || data[n-1] == 13) { n -= 1 }
+    if n < begin.len() + end.len() + 2 || !std.bytes.starts_with(data, begin) || !std.bytes.ends_with(data[0..n], end) {
+        fail .Invalid
+    }
+    let encoded: Vec<u8> = []
+    defer encoded.zeroize()
+    for byte in data[begin.len()..(n - end.len())] {
+        if byte != 10 && byte != 13 { encoded.push(byte) }
+    }
+    std.enc.base64_decode_vec(encoded, .Standard) catch { _ => fail .Invalid }
+}
+
+fn ssh_identity(path: str) -> SshIdentity needs { std.sys.Fs } fails { Error } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch { _ => fail .Invalid }
+    defer std.sys.Fs.close_quiet(move fd)
+    let stat = std.sys.Fs.stat_fd(fd) catch { _ => fail .Invalid }
+    if stat.mode & 63 != 0 { fail .Denied }
+    let file = std.sys.Fs.read_regular_bounded_fd(fd, 131072) catch { _ => fail .Invalid }
+    defer file.zeroize()
+    let raw = sa_unarmor(file.view_of())?
+    defer raw.zeroize()
+    sa_decode_identity(raw)?
+}
+
+// Blood TLS returns canonical DER. SSH carries the two positive integers
+// as mpints with the same sign-octet convention.
+priv fn sa_ssh_signature(id: SshIdentity, data: [u8]) -> Vec<u8> {
+    if id.kind == "ssh-ed25519" { return std.slice.to_vec(std.crypto.ed25519_sign_bytes(id.seed, data)) }
+    let der = if id.kind == "ecdsa-sha2-nistp256" {
+        tls.ecdsa_p256_sign(id.seed, std.crypto.sha256(data))
+    } else {
+        tls.ecdsa_p384_sign(id.wide, std.crypto.sha384(data))
+    }
+    if der.len() < 8 || der[0] != 48 || der[1].to_u64() + 2 != der.len() { return [] }
+    let pos: u64 = 2
+    let out: Vec<u8> = []
+    for i in 0..2 {
+        if pos + 2 > der.len() || der[pos] != 2 { return [] }
+        let n = der[pos + 1].to_u64()
+        pos += 2
+        if n == 0 || pos + n > der.len() { return [] }
+        sa_put(mut out, der[pos..(pos + n)])
+        pos += n
+    }
+    if pos != der.len() { return [] }
+    out
+}
+
+fn SshIdentity.request(id: SshIdentity, session_id: [u8], user: str) -> Vec<u8> {
+    if id.blob.is_empty() || session_id.is_empty() || session_id.len() > 64 || user.len() > 1024 { return [] }
+    let payload: Vec<u8> = [50]
+    sa_put(mut payload, user)
+    sa_put(mut payload, "ssh-connection")
+    sa_put(mut payload, "publickey")
+    payload.push(1)
+    sa_put(mut payload, id.kind)
+    sa_put(mut payload, id.blob)
+    let transcript: Vec<u8> = []
+    sa_put(mut transcript, session_id)
+    transcript.push_bytes(payload)
+    let signature: Vec<u8> = []
+    sa_put(mut signature, id.kind)
+    sa_put(mut signature, sa_ssh_signature(id, transcript))
+    sa_put(mut payload, signature)
+    payload
+}
+
+fn SshIdentity.public_blob(id: SshIdentity) -> Vec<u8> { id.blob.clone() }

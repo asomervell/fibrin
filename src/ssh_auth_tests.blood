@@ -1,0 +1,158 @@
+namespace fibrin
+
+priv fn sa_test_blob(seed: [u8; 32]) -> Vec<u8> {
+    let pubkey: Vec<u8> = []
+    sa_put(mut pubkey, "ssh-ed25519")
+    sa_put(mut pubkey, std.crypto.ed25519_public(seed))
+    pubkey
+}
+
+priv fn sa_test_key(seed: [u8; 32]) -> Vec<u8> {
+    let pair = std.slice.to_vec(seed)
+    pair.push_bytes(std.crypto.ed25519_public(seed))
+    let block: Vec<u8> = []
+    block.push_u32_be(101)
+    block.push_u32_be(101)
+    block.push_bytes(sa_test_blob(seed))
+    sa_put(mut block, pair)
+    sa_put(mut block, "fixture")
+    let count = 8 - (block.len() % 8)
+    if count != 8 {
+        for i in 0..count { block.push((i + 1).to_u8()) }
+    }
+    let raw = std.bytes.of_str("openssh-key-v1")
+    raw.push(0)
+    sa_put(mut raw, "none")
+    sa_put(mut raw, "none")
+    sa_put(mut raw, [])
+    raw.push_u32_be(1)
+    sa_put(mut raw, sa_test_blob(seed))
+    sa_put(mut raw, block)
+    raw
+}
+
+test "SSH authentication binds session, user, service, method and exact authorized key" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("fibrin-ssh")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "fixture")
+        let seed = std.crypto.ed25519_keygen()?
+        let raw = sa_test_key(seed)
+        let encoded = std.enc.base64_str(raw, .Standard)
+        let data = "-----BEGIN OPENSSH PRIVATE KEY-----\n$encoded\n-----END OPENSSH PRIVATE KEY-----\n"
+        assert cli_write_new(path, data)
+        let id = ssh_identity(path)?
+        let blob = sa_test_blob(seed)
+        let line = "ssh-ed25519 ${std.enc.base64_str(blob, .Standard)} comment"
+        let file = std.path.join(dir.path(), "authorized_keys")
+        std.sys.write_text(file, "#test\r\n$line\r\n")?
+        let auth = ssh_auth_load("$line,$file")?
+        let sid = [6u8; 32]
+        let request = id.request(sid, "test")
+        assert auth.verify(sid, request) == 2
+        assert auth.verify([7u8; 32], request) == 0
+        assert SshAuth {}.verify(sid, request) == 0
+        for i in 0..request.len() { assert auth.verify(sid, request[0..i]) == 0 }
+        let probe = request.slice(0, request.len() - 87)
+        probe[40] = 0
+        assert auth.verify(sid, probe) == 1
+        probe.push(0)
+        assert auth.verify(sid, probe) == 0
+        for i in [0u64, 5, 14, 40, 41, 46, 88, request.len() - 1] {
+            let altered = request.clone()
+            altered[i] ^= 1
+            assert auth.verify(sid, altered) == 0
+        }
+        id.wipe()
+        assert id.request(sid, "test").is_empty()
+        assert (try ssh_auth_load("restrict $line")) is .Err(_)
+        assert (try ssh_auth_load("$line,")) is .Err(_)
+        std.sys.write_text(file, "# empty\n")?
+        assert (try ssh_auth_load("$line,$file")) is .Err(_)
+    }
+}
+
+test "SSH authentication refuses corrupt or encrypted private keys" {
+    let raw = sa_test_key([11u8; 32])
+    assert (try sa_decode_identity(raw)) is .Ok(_)
+    for i in 0..raw.len() { assert (try sa_decode_identity(raw[0..i])) is .Err(_) }
+    for i in [0u64, 19, 27, 38, 88, 100, 135, 168, 204, raw.len() - 1] {
+        let altered = raw.clone()
+        altered[i] ^= 1
+        assert (try sa_decode_identity(altered)) is .Err(_)
+    }
+}
+
+test "SSH authorized key GitHub sources validate user and fail closed" {
+    provide { http.Client.Stub(.empty()) } {
+        for user in ["", "-start", "end-", ".", "a/b", "user?x", "foo.bar", "1234567890123456789012345678901234567890"] {
+            assert (try sa_github(user)) is .Err(_)
+        }
+        assert http.ClientStubCtrl.requests().len() == 0
+        http.ClientStubCtrl.on_get("/alice-test.keys", 200, "fixture")
+        assert sa_github("alice-test")? == "fixture"
+        let requests = http.ClientStubCtrl.requests()
+        assert requests[0].url == "https://github.com/alice-test.keys"
+        assert requests[0].timeout.total_ms == 10000
+        assert requests[0].headers.get("User-Agent") == .Some("tailcat")
+        http.ClientStubCtrl.on_get("/bob.keys", 404, "")
+        assert (try sa_github("bob")) is .Err(_)
+    }
+}
+
+test "SSH authentication signs P256 and P384 identities and validates private scalars" {
+    provide { std.sys.Host } {
+        for curve in ["nistp256", "nistp384"] {
+            let short = curve == "nistp256"
+            let scalar = [0u8; 48]
+            scalar[47] = 9
+            let point = std.bytes.Bytes.new()
+            if short { tls.p256_public(as_key(scalar[16..]), mut point) }
+            else { tls.p384_public(scalar, mut point) }
+            let blob: Vec<u8> = []
+            sa_put(mut blob, "ecdsa-sha2-$curve")
+            sa_put(mut blob, curve)
+            sa_put(mut blob, point.view_of())
+            let block: Vec<u8> = [1, 2, 3, 4, 1, 2, 3, 4]
+            block.push_bytes(blob)
+            sa_put(mut block, [9u8])
+            sa_put(mut block, "fixture")
+            let n = (8 - block.len() % 8) % 8
+            for i in 0..n { block.push((i + 1).to_u8()) }
+            let id = sa_identity_block(block, blob)?
+            defer id.wipe()
+            let key = ssh_auth_load("ecdsa-sha2-$curve ${std.enc.base64_str(blob, .Standard)}")?
+            let packet = id.request([3u8; 32], "abc")
+            assert key.verify([3u8; 32], packet) == 2
+            block[8 + blob.len() + 4] = 10
+            assert (try sa_identity_block(block, blob)) is .Err(_)
+        }
+    }
+}
+
+test "SSH auth security key signatures bind application, counter and user presence" {
+    let seed = [9u8; 32]
+    let kind = "sk-ssh-ed25519@openssh.com"
+    let blob: Vec<u8> = []
+    sa_put(mut blob, kind)
+    sa_put(mut blob, std.crypto.ed25519_public(seed))
+    sa_put(mut blob, "ssh:test")
+    let key = sa_public(blob)?
+    let data = std.bytes.of_str("session-bound authentication request")
+    for present in [0u8, 1] {
+        let flags: Vec<u8> = [present, 0, 0, 0, 7]
+        let signed = std.slice.to_vec(std.crypto.sha256("ssh:test"))
+        signed.push_bytes(flags)
+        signed.push_bytes(std.crypto.sha256(data))
+        let sig: Vec<u8> = []
+        sa_put(mut sig, kind)
+        sa_put(mut sig, std.crypto.ed25519_sign_bytes(seed, signed))
+        sig.push_bytes(flags)
+        assert sa_verify(key, kind, data, sig)? == (present == 1)
+        let other = key.clone()
+        other.application = std.bytes.of_str("ssh:other")
+        assert !sa_verify(other, kind, data, sig)?
+        sig[sig.len() - 1] ^= 1
+        assert !sa_verify(key, kind, data, sig)?
+    }
+}

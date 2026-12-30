@@ -1,0 +1,113 @@
+namespace fibrin
+
+struct SocksRoute {
+    address: str
+    remote: Vec<u8> = []
+    streams: Streams
+    ready: bool = false
+    failed: bool = false
+    last: u64
+}
+
+struct SocksLink {
+    index: u64
+    network: Network
+}
+
+struct SocksPool {
+    fallback: str = ""
+    routes: Vec<SocksRoute> = []
+}
+
+fn SocksRoute.dial(mut route: SocksRoute, target: SocksTarget, proto: Protocol, now: u64)
+        -> Option<u64> needs { std.sys.Random } {
+    if target.endpoint is .Some(dst) {
+        return route.streams.dial_to(route.remote, proto, dst, now)
+    }
+    route.streams.dial(route.remote, proto, target.port, now)
+}
+
+fn SocksPool.lookup(mut pool: SocksPool, address: str, now: u64) -> Option<u64> {
+    if address.is_empty() { return .None }
+    let slot = pool.routes.len()
+    for i in 0..pool.routes.len() {
+        if pool.routes[i].address.is_empty() { slot = i }
+        if pool.routes[i].address == address {
+            pool.routes[i].last = now
+            return .Some(i)
+        }
+    }
+    if slot >= 16 { return .None }
+    let route = SocksRoute { address: address.clone(), streams: Streams.new([]), last: now }
+    if slot == pool.routes.len() { pool.routes.push(route) }
+    else { pool.routes[slot] = route }
+    .Some(slot)
+}
+
+fn SocksLink.close(move l: SocksLink) needs { std.sys.Net } {
+    let SocksLink { network, .. } = move l
+    network.close()
+}
+
+// Keep socket ownership in a linear vector. Between network polls the hub
+// holds each network's streams so a client can select its own destination.
+priv fn SocksLink.poll(mut l: SocksLink, mut route: SocksRoute, now: u64)
+        -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Random } {
+    if route.streams.slots.is_empty() && now >= route.last + 120000 {
+        route.address = ""
+        return false
+    }
+    l.network.streams = std.mem.replace(mut route.streams, Streams.new([]))
+    let result = try l.network.turn()
+    route.streams = std.mem.replace(mut l.network.streams, Streams.new([]))
+    if result is .Err(_) {
+        route.failed = true
+        route.ready = false
+        route.streams.revoke(route.remote)
+        return false
+    }
+    route.ready = l.network.ready()
+    true
+}
+
+priv fn Socks.open_route(mut s: Socks, i: u64, cfg: Config)
+        needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+    let config = cfg.clone()
+    defer std.mem.volatile_zero(mut config.key)
+    defer config.psk.zeroize()
+    config.address = s.pool.routes[i].address.clone()
+    let result = try Network.open(config)
+    let .Ok(n) = move result else {
+        s.pool.routes[i].failed = true
+        return
+    }
+    s.pool.routes[i].remote = n.remote()
+    s.pool.routes[i].streams = std.mem.replace(mut n.streams, Streams.new([]))
+    s.links.push_linear(SocksLink { index: i, network: n })
+}
+
+fn Socks.drive(mut s: Socks, cfg: Config)
+        needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns }
+        fails { Error } {
+    let now = clock_ms()
+    if s.pool.fallback.is_empty() && !cfg.address.is_empty() {
+        s.pool.fallback = cfg.address.clone()
+        let _ = s.pool.lookup(cfg.address, now)
+    }
+    for i in 0..s.pool.routes.len() {
+        if s.pool.routes[i].address.is_empty() { continue }
+        if s.pool.routes[i].failed {
+            if now > s.pool.routes[i].last + 15000 { s.pool.routes[i].address = "" }
+        } else if s.pool.routes[i].remote.is_empty() { s.open_route(i, cfg) }
+    }
+    let keep = Vec.new_linear<SocksLink>()
+    while !s.links.is_empty_linear() {
+        let .Some(l) = s.links.try_pop() else { break }
+        let i = l.index
+        if l.poll(mut s.pool.routes[i], now) { keep.push_linear(move l) }
+        else { l.close() }
+    }
+    let empty = std.mem.replace(mut s.links, move keep)
+    empty.drain_with { move l => l.close() }
+    s.turn(now) catch { _ => fail .Network }
+}

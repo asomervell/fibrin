@@ -1,0 +1,63 @@
+namespace fibrin
+
+// Copyright (c) Tailscale Inc & contributors
+// SPDX-License-Identifier: BSD-3-Clause
+// Tailcat 755f7077 cmd/tailcat/ls.go.
+fn sc_mode(mode: u32) -> str {
+    let out = match mode & 61440 {
+        16384 => "d",
+        40960 => "L",
+        _ => "-",
+    }
+    let bits: Vec<str> = ["r", "w", "x"]
+    for i in 0..9 {
+        if mode & (1u32 << (8-i).to_u32()) != 0 { out.push(bits[i%3]) } else { out.push("-") }
+    }
+    out
+}
+
+priv fn sc_date(mtime: u32) -> str needs { std.sys.Clock } {
+    let stamp = std.time.Timestamp { ns: mtime.to_i64() * 1000000000 }
+    let dt = std.time.local(stamp) ?? std.time.utc(stamp)
+    let months: Vec<str> = ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"]
+    let month = months[dt.date.month.to_u64() - 1]
+    let day = dt.date.day.to_u64()
+    let gap = if day < 10 { "  " } else { " " }
+    if std.sys.Clock.wall().ns > stamp.ns + 15552000000000000 {
+        return "$month$gap$day  ${dt.date.year}"
+    }
+    let hr = dt.time.hour.to_u64()
+    let min = dt.time.minute.to_u64()
+    let h = if hr < 10 { "0$hr" } else { "$hr" }
+    let m = if min < 10 { "0$min" } else { "$min" }
+    "$month$gap$day $h:$m"
+}
+
+priv fn sc_print(name: str, attrs: ScAttrs, long: bool)
+        needs { std.sys.Clock, std.sys.Stdio } fails { Error } {
+    let line = ""
+    if long {
+        let size = "${attrs.size}"
+        line = "${sc_mode(attrs.mode)} "
+        while line.len() + size.len() < 23 { line.push(" ") }
+        line.push("$size ${sc_date(attrs.mtime)} ")
+    }
+    line.push(name)
+    if attrs.mode & 61440 == 16384 { line.push("/") }
+    line.push("\n")
+    std.sys.Stdio.write_out(line) catch { _ => fail .Closed }
+}
+
+fn sc_list(mut io: SshIo, cfg: ScArgs)
+        needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Error } {
+    let c = ScClient {}
+    let path = cfg.paths[0].path
+    let .Some(a) = c.stat(mut io, path, true)? else { fail .Invalid }
+    if a.mode & 61440 != 16384 {
+        let name = if path.starts_with("./") { path[2..].clone() } else { path.clone() }
+        return sc_print(name, a, cfg.long)?
+    }
+    for entry in c.entries(mut io, path)? {
+        sc_print(entry.name, entry.attrs, cfg.long)?
+    }
+}

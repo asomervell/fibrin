@@ -158,6 +158,27 @@ def transfer(server, client, path, remote=None, binary=None, relay_only=False):
     print(f'{Path(server).name} <- {Path(client).name} ({route}), {len(payload)} bytes OK', flush=True)
 
 
+def mac_services(path, remote, binary):
+    """Only the test relay is forwarded. Require direct UDP for each job."""
+    payload = os.urandom(256 * 1024 + 111)
+
+    def client(addr, args, data=b''):
+        port = private_port(json.loads(run([LOCAL, 'parse', addr])))
+        ssh = [*SSH, '-oExitOnForwardFailure=yes', '-R', f'127.0.0.1:{port}:127.0.0.1:{port}', remote]
+        cmd = [binary, *FLAGS, '--until-direct', '--timeout=25s', *args]
+        return run([*ssh, shlex.join(cmd)], data, timeout=90)
+
+    with listening(LOCAL, path, 'no-auth-ssh', '--', '/bin/cat') as (_, addr):
+        if client(addr, ['ssh', addr, 'ignored'], payload) != payload:
+            raise RuntimeError('forced command changed the cross-Mac payload')
+    with tempfile.TemporaryDirectory() as root:
+        (Path(root) / 'payload').write_bytes(payload)
+        with listening(LOCAL, path, '--files=' + root + ':ro') as (_, addr):
+            if client(addr, ['ls', addr]) != b'payload\n':
+                raise RuntimeError('cross-Mac SFTP listing failed')
+    print('cross-Mac forced command and read-only SFTP over direct UDP OK', flush=True)
+
+
 def performance(server, client, path):
     options = ['--hybrid'] if server != LOCAL else []
     with listening(server, path, *options, 'perf') as (_, address):
@@ -230,6 +251,7 @@ def main():
         if args.mac:
             with remote_binary(args.mac) as remote:
                 transfer(LOCAL, LOCAL, path, args.mac, remote)
+                mac_services(path, args.mac, remote)
         if args.stock:
             if os.path.samefile(args.stock, LOCAL):
                 raise ValueError('--stock must identify a separate Tailcat binary')

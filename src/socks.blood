@@ -1,22 +1,25 @@
 namespace fibrin
 
-// Local SOCKS5 CONNECT for the server.tailcat convention in Tailcat 755f7077.
-// RFC 1928 sections 3–6. The caller supplies one authenticated remote node.
-// No name resolution or implicit routing through an exit node is performed.
+// RFC 1928. Keep the unauthenticated SOCKS listener on loopback and
+// require a configured server before resolving or routing IP destinations.
 struct Socks {
     listener: std.os.Fd
     bound: std.sys.SocketAddr
     clients: Vec<SocksClient>
-    active: Pump
+    links: Vec<SocksLink>
+    pool: SocksPool
+    associations: Vec<SocksAssociation>
 }
 
 @derive(Copy, std.Eq)
-priv enum SocksStage { Greeting, Request, Dialing, Streaming, Refusing }
+priv enum SocksStage { Greeting, Request, Waiting, Associate, Dialing, Streaming, Refusing }
 
 priv struct SocksClient {
     flow: PumpFlow
     stage: SocksStage = .Greeting
     input: std.bytes.Bytes
+    route: u64 = 0
+    target: SocksTarget = SocksTarget { address: "", port: 0, end: 0 }
 }
 
 priv fn socks_bind(bind: str, port: u16) -> Option<std.sys.SocketAddr> {
@@ -31,17 +34,15 @@ priv fn socks_bind(bind: str, port: u16) -> Option<std.sys.SocketAddr> {
     .Some(addr)
 }
 
-fn socks_start(bind: str, port: u16) -> Socks needs { std.sys.Net, std.sys.Stdio } fails { ProxyError } {
+fn socks_start(bind: str, port: u16) -> Socks needs { std.sys.Net } fails { ProxyError } {
     let .Some(addr) = socks_bind(bind, port) else { fail .Denied }
     let mapping = Forward { listen: addr.text(), target: "", port: 0 }
     let listener = proxy_listen(mapping)?
     errdefer std.sys.Net.close_quiet(move listener)
     let assigned = std.sys.Net.local_port(listener) catch { _ => fail .Io }
     let bound = addr.with_port(assigned)
-    std.sys.Stdio.write_out("socks5h://${bound.text()}\n") catch { _ => fail .Io }
-    let plan = ServeSet { ports: [], services: [], targets: [], socket: "" }
-    let active = pump_new(plan, [])?
-    Socks { listener, bound, clients: Vec.new_linear<SocksClient>(), active }
+    Socks { listener, bound, clients: Vec.new_linear<SocksClient>(), links: Vec.new_linear<SocksLink>(),
+            associations: Vec.new_linear<SocksAssociation>(), pool: SocksPool {} }
 }
 
 priv fn SocksClient.close(move c: SocksClient) needs { std.sys.Net } {
@@ -51,8 +52,9 @@ priv fn SocksClient.close(move c: SocksClient) needs { std.sys.Net } {
 }
 
 fn Socks.close(move s: Socks) needs { std.sys.Net } {
-    let Socks { listener, clients, active, .. } = move s
-    active.close()
+    let Socks { listener, clients, links, associations, .. } = move s
+    links.drain_with { move l => l.close() }
+    associations.drain_with { move a => a.close() }
     std.sys.Net.close_quiet(move listener)
     clients.drain_with { move c => c.close() }
 }
@@ -81,26 +83,8 @@ priv fn SocksClient.greet(mut c: SocksClient) needs { std.sys.Net } fails { Prox
     c.stage = .Request
 }
 
-@derive(Copy)
-priv enum SocksRequest { Wait, Refuse(u8), Connect(u16, u64) }
-
-priv fn socks_request(bytes: [u8]) -> SocksRequest {
-    if bytes.len() < 4 { return .Wait }
-    if bytes[0] != 5 || bytes[2] != 0 { return .Refuse(1) }
-    if bytes[1] != 1 { return .Refuse(7) }
-    if bytes[3] == 1 || bytes[3] == 4 { return .Refuse(2) }
-    if bytes[3] != 3 { return .Refuse(8) }
-    if bytes.len() < 5 { return .Wait }
-    let end = 5 + bytes[4].to_u64()
-    if bytes.len() < end + 2 { return .Wait }
-    if !std.slice.eq(bytes[5..end], "server.tailcat") { return .Refuse(2) }
-    let port = std.bytes.load_u16_be(bytes, end)
-    if port == 0 { return .Refuse(2) }
-    .Connect(port, end + 2)
-}
-
-priv fn SocksClient.request(mut c: SocksClient, mut s: Streams, remote: [u8], now: u64)
-        needs { std.sys.Net, std.sys.Random } fails { ProxyError } {
+priv fn SocksClient.request(mut c: SocksClient, mut pool: SocksPool, now: u64)
+        needs { std.sys.Net, std.sys.Dns } fails { ProxyError } {
     if c.flow.socket.read()? is .Some(chunk) {
         if chunk.is_empty() { fail .Closed }
         // A 257-byte method list, a 262-byte request and one read ahead.
@@ -109,15 +93,19 @@ priv fn SocksClient.request(mut c: SocksClient, mut s: Streams, remote: [u8], no
     }
     if c.stage == .Greeting { c.greet()? }
     if c.stage != .Request { return }
-    match socks_request(c.input.view_of()) {
+    match socks_request(c.input.view_of(), pool.fallback, false) {
         .Wait => ()
         .Refuse(code) => c.refuse(code)?
-        .Connect(port, n) => {
-            let .Some(id) = s.dial(remote, .Tcp, port, now) else { return c.refuse(1)? }
-            c.flow.id = id
-            c.flow.last = now
-            c.input.consume(n)
-            c.stage = .Dialing
+        .Associate(port) => {
+            c.target.port = port
+            c.stage = .Associate
+        }
+        .Connect(target) => {
+            let .Some(i) = pool.lookup(target.address, now) else { return c.refuse(1)? }
+            c.input.consume(target.end)
+            c.target = target
+            c.route = i
+            c.stage = .Waiting
         }
     }
 }
@@ -138,25 +126,37 @@ priv fn SocksClient.connected(mut c: SocksClient, mut s: Streams)
     c.stage = .Streaming
 }
 
-priv fn SocksClient.turn(mut c: SocksClient, mut s: Streams, remote: [u8], now: u64)
-        -> bool needs { std.sys.Net, std.sys.Random } fails { ProxyError } {
+priv fn SocksClient.turn(mut c: SocksClient, mut pool: SocksPool, now: u64)
+        -> bool needs { std.sys.Net, std.sys.Random, std.sys.Dns } fails { ProxyError } {
+    if c.stage == .Streaming { return c.flow.exchange(mut pool.routes[c.route].streams, now)? }
     c.flow.socket.turn()?
     if c.stage == .Refusing { return c.flow.socket.pending() }
     if now - std.num.min(now, c.flow.last) >= 15000 {
         c.refuse(6)?
+    } else if c.stage == .Waiting {
+        let i = c.route
+        if pool.routes[i].failed { c.refuse(4)? }
+        else if pool.routes[i].ready {
+            let .Some(id) = pool.routes[i].dial(c.target, .Tcp, now) else {
+                c.refuse(1)?
+                return c.flow.socket.pending()
+            }
+            c.flow.id = id
+            c.flow.last = now
+            c.stage = .Dialing
+        }
     } else if c.stage == .Dialing {
-        c.connected(mut s)?
+        c.connected(mut pool.routes[c.route].streams)?
     } else {
-        c.request(mut s, remote, now)?
+        c.request(mut pool, now)?
     }
     c.stage != .Refusing || c.flow.socket.pending()
 }
 
-fn Socks.turn(mut s: Socks, mut streams: Streams, remote: [u8], now_ms: u64)
-        needs { std.sys.Net, std.sys.Random } fails { ProxyError } {
-    if remote.len() != 32 { fail .Invalid }
+fn Socks.turn(mut s: Socks, now_ms: u64)
+        needs { std.sys.Net, std.sys.Random, std.sys.Dns } fails { ProxyError } {
     for _ in 0..4 {
-        if s.clients.len_linear() + s.active.flows.len_linear() >= 256 { break }
+        if s.clients.len_linear() + s.associations.len_linear() >= 256 { break }
         let .Some(socket) = proxy_accept(s.listener)? else { break }
         let flow = PumpFlow { id: 0, socket, last: now_ms }
         s.clients.push_linear(SocksClient { flow, input: std.bytes.Bytes.new() })
@@ -164,23 +164,27 @@ fn Socks.turn(mut s: Socks, mut streams: Streams, remote: [u8], now_ms: u64)
     let keep = Vec.new_linear<SocksClient>()
     while !s.clients.is_empty_linear() {
         let .Some(c) = s.clients.try_pop() else { break }
-        let alive = try c.turn(mut streams, remote, now_ms)
-        if alive is .Ok(true) && c.stage == .Streaming {
+        let alive = try c.turn(mut s.pool, now_ms)
+        if alive is .Ok(true) && c.stage == .Associate {
+            let port = c.target.port
             let SocksClient { flow, .. } = move c
-            s.active.flows.push_linear(move flow)
+            let PumpFlow { socket, .. } = move flow
+            let result = try socks_associate(move socket, s.bound, port)
+            let .Ok(assoc) = move result else { continue }
+            s.associations.push_linear(move assoc)
         } else if alive is .Ok(true) {
             keep.push_linear(move c)
         } else {
             let id = c.flow.id
+            let i = c.route
             if id != 0 {
-                if streams.closed(id) { streams.remove(id) } else { pump_abort(mut streams, id) }
+                if s.pool.routes[i].streams.closed(id) { s.pool.routes[i].streams.remove(id) }
+                else { pump_abort(mut s.pool.routes[i].streams, id) }
             }
             c.close()
         }
     }
     let empty = std.mem.replace(mut s.clients, move keep)
     empty.drain_with { move c => c.close() }
-    // This pump has no inbound listeners or service mappings. The DNS
-    // capability required by Pump.turn is never exercised here.
-    provide { std.sys.Dns.Live } { s.active.turn(mut streams, [], remote, now_ms)? }
+    s.poll_udp(now_ms)
 }

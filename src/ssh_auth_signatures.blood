@@ -1,0 +1,90 @@
+namespace fibrin
+
+// SSH public-key and signature encodings follow RFC 4253 §6.6,
+// RFC 5656 §3, RFC 8332 and OpenSSH PROTOCOL.u2f.
+struct SaPublic {
+    kind: str
+    point: Vec<u8>
+    exponent: Vec<u8> = []
+    application: Vec<u8> = []
+}
+
+priv fn sa_magnitude(data: Vec<u8>) -> Vec<u8> fails { Error } {
+    if data.is_empty() || data[0] >= 128 { fail .Invalid }
+    if data[0] != 0 { return data.clone() }
+    if data.len() == 1 || data[1] < 128 { fail .Invalid }
+    data.slice(1, data.len())
+}
+
+fn sa_public(data: [u8]) -> SaPublic fails { Error } {
+    let pos: u64 = 0
+    let kind = sa_text(data, mut pos)?
+    let point: Vec<u8> = []
+    let exponent: Vec<u8> = []
+    let application: Vec<u8> = []
+    match kind {
+        "ssh-ed25519" | "sk-ssh-ed25519@openssh.com" => {
+            point = sa_next(data, mut pos)?
+            if point.len() != 32 || as_key(point) == [0u8; 32] { fail .Invalid }
+        },
+        "ssh-rsa" => {
+            exponent = sa_magnitude(sa_next(data, mut pos)?)?
+            point = sa_magnitude(sa_next(data, mut pos)?)?
+            if !tls.rsa_key_ok(point, exponent) { fail .Invalid }
+        },
+        "ecdsa-sha2-nistp256" | "ecdsa-sha2-nistp384" | "sk-ecdsa-sha2-nistp256@openssh.com" | "sk-ecdsa-sha2-nistp384@openssh.com" => {
+            let curve: tls.Curve = if kind == "ecdsa-sha2-nistp384" || kind == "sk-ecdsa-sha2-nistp384@openssh.com" { .P384 } else { .P256 }
+            let expected = if curve == .P384 { "nistp384" } else { "nistp256" }
+            if sa_text(data, mut pos)? != expected { fail .Invalid }
+            point = sa_next(data, mut pos)?
+            if !tls.ec_point_valid(curve, point) { fail .Invalid }
+        },
+        _ => fail .Invalid,
+    }
+    if kind.starts_with("sk-") {
+        application = sa_next(data, mut pos)?
+        if !std.bytes.starts_with(application, "ssh:") { fail .Invalid }
+    }
+    if pos != data.len() { fail .Invalid }
+    SaPublic { kind, point, exponent, application }
+}
+
+priv fn sa_ecdsa(curve: tls.Curve, point: [u8], msg: [u8], raw: [u8]) -> bool fails { Error } {
+    let pos: u64 = 0
+    let r = sa_next(raw, mut pos)?
+    let s = sa_next(raw, mut pos)?
+    if pos != raw.len() || r.len() > curve.len() + 1 || s.len() > curve.len() + 1 { return false }
+    // SSH's positive mpints are already DER INTEGER contents. Let the
+    // verifier enforce minimal encoding and both scalar ranges.
+    let sig: Vec<u8> = [48, (4 + r.len() + s.len()).to_u8(), 2, r.len().to_u8()]
+    sig.push_bytes(r)
+    sig.push(2)
+    sig.push(s.len().to_u8())
+    sig.push_bytes(s)
+    if curve == .P384 {
+        return (try tls.ecdsa_verify(curve, point, std.crypto.sha384(msg), sig)) is .Ok(_)
+    }
+    (try tls.ecdsa_verify(curve, point, std.crypto.sha256(msg), sig)) is .Ok(_)
+}
+
+fn sa_verify(key: SaPublic, algorithm: str, data: Vec<u8>, encoded: [u8]) -> bool fails { Error } {
+    let pos: u64 = 0
+    if sa_text(encoded, mut pos)? != algorithm { return false }
+    let raw = sa_next(encoded, mut pos)?
+    let msg = data.clone()
+    if !key.application.is_empty() {
+        if encoded.len() - pos != 5 || (encoded[pos] & 1) == 0 { return false }
+        msg = std.slice.to_vec(std.crypto.sha256(key.application))
+        msg.push_bytes(encoded[pos..])
+        msg.push_bytes(std.crypto.sha256(data))
+    } else if pos != encoded.len() { return false }
+    match algorithm {
+        "ssh-ed25519" | "sk-ssh-ed25519@openssh.com" =>
+            std.crypto.ed25519_verify_bytes(as_key(key.point), msg, raw) is .Valid,
+        "ecdsa-sha2-nistp256" | "sk-ecdsa-sha2-nistp256@openssh.com" => sa_ecdsa(.P256, key.point, msg, raw)?,
+        "ecdsa-sha2-nistp384" | "sk-ecdsa-sha2-nistp384@openssh.com" => sa_ecdsa(.P384, key.point, msg, raw)?,
+        "rsa-sha2-256" => (try tls.rsa_pkcs1_verify(key.point, key.exponent, .Sha256, std.crypto.sha256(msg), raw)) is .Ok(_),
+        "rsa-sha2-512" => (try tls.rsa_pkcs1_verify(key.point, key.exponent, .Sha512, std.crypto.sha512(msg), raw)) is .Ok(_),
+        _ => false,
+    }
+}

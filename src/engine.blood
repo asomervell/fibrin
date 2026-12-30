@@ -184,6 +184,9 @@ fn Peer.decode(mut p: Peer, l: Local, bytes: [u8], now: u64) -> Option<IpPacket>
     p.last_rx = now
     if raw.is_empty() { return .None }
     let .Some(packet) = ip_parse(raw) else { return .None }
-    if packet.src != peer_ip(p.node) || packet.dst != peer_ip(l.node) { return .None }
+    // The other endpoint may be a forwarded destination. Streams.receive
+    // enforces the exit policy and the complete authenticated flow tuple.
+    if l.client && packet.dst != peer_ip(l.node) { return .None }
+    if !l.client && packet.src != peer_ip(p.node) { return .None }
     .Some(packet)
 }

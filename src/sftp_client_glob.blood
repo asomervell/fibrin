@@ -1,0 +1,168 @@
+namespace fibrin
+
+// Match individual SFTP names, never a command line or a joined path.
+enum ScGlob {
+    Literal(u32),
+    Any,
+    Star,
+    Class(bool, Vec<(u32, u32)>),
+}
+
+priv fn sc_point(p: Vec<u32>, mut i: u64) -> u32 {
+    if p[i] == 92 && i + 1 < p.len() { i += 1 }
+    i += 1
+    p[i - 1]
+}
+
+priv fn sc_class(p: Vec<u32>, start: u64) -> Option<(ScGlob, u64)> {
+    let i = start
+    let invert = i < p.len() && (p[i] == 33 || p[i] == 94)
+    if invert { i += 1 }
+    let spans: Vec<(u32, u32)> = []
+    while i < p.len() {
+        if p[i] == 93 && !spans.is_empty() { return .Some((.Class(invert, spans), i+1)) }
+        let first = sc_point(p, mut i)
+        let last = first
+        if i + 1 < p.len() && p[i] == 45 && p[i+1] != 93 {
+            i += 1
+            last = sc_point(p, mut i)
+        }
+        spans.push((first, last))
+    }
+    .None
+}
+
+fn sc_compile(pattern: str) -> Vec<ScGlob> {
+    let p: Vec<u32> = []
+    for ch: u32 in pattern.chars() { p.push(ch) }
+    let tokens: Vec<ScGlob> = []
+    let i: u64 = 0
+    while i < p.len() {
+        if p[i] == 42 {
+            tokens.push(.Star)
+            while i < p.len() && p[i] == 42 { i += 1 }
+        } else if p[i] == 63 {
+            tokens.push(.Any)
+            i += 1
+        } else if p[i] == 91 && sc_class(p, i+1) is .Some((token, next)) {
+            tokens.push(token)
+            i = next
+        } else { tokens.push(.Literal(sc_point(p, mut i))) }
+    }
+    tokens
+}
+
+priv fn sc_accept(token: ScGlob, ch: u32) -> bool {
+    match token {
+        .Star => false,
+        .Literal(value) => ch == value,
+        .Any => true,
+        .Class(invert, spans) => {
+            for (first, last) in spans {
+                if ch >= first && ch <= last { return !invert }
+            }
+            invert
+        },
+    }
+}
+
+// Retry only the most recent star, avoiding recursive/exponential backtracking.
+fn sc_match(pattern: Vec<ScGlob>, name: str) -> bool {
+    if pattern.is_empty() || !sc_leaf(name) { return false }
+    if name.starts_with(".") && !(pattern[0] is .Literal(46)) { return false }
+    let chars: Vec<u32> = []
+    for ch: u32 in name.chars() { chars.push(ch) }
+    let i: u64 = 0
+    let j: u64 = 0
+    let resume: u64 = 0
+    let retry: u64 = 0
+    while j < chars.len() {
+        if i < pattern.len() && pattern[i] is .Star {
+            i += 1
+            resume = i
+            retry = j
+        } else if i < pattern.len() && sc_accept(pattern[i], chars[j]) {
+            i += 1
+            j += 1
+        } else if resume != 0 {
+            retry += 1
+            j = retry
+            i = resume
+        } else { return false }
+    }
+    while i < pattern.len() && pattern[i] is .Star { i += 1 }
+    i == pattern.len()
+}
+
+priv fn sc_pattern(path: str) -> bool {
+    path.contains("*") || path.contains("?") || path.contains("[") || path.contains("\\")
+}
+
+@derive(Copy)
+struct ScBudget {
+    entries: u64 = 100000
+    bytes: u64 = 16777216
+    dirs: u64 = 4096
+}
+
+priv fn sc_candidate(mut c: ScClient, mut io: SshIo, mut budget: ScBudget,
+                     path: ScPath, dir: bool, mut out: Vec<ScPath>)
+        needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { Error } {
+    if budget.entries == 0 || path.path.len() > budget.bytes { fail .Limit }
+    budget.entries -= 1
+    budget.bytes -= path.path.len()
+    let .Some(a) = c.stat(mut io, path.path, false)? else { return }
+    if a.mode & 61440 == 40960 { fail .Denied }
+    if dir && a.mode & 61440 != 16384 { return }
+    out.push(path.clone())
+}
+
+priv fn sc_expand(mut c: ScClient, mut io: SshIo, mut budget: ScBudget, path: str) -> Vec<ScPath>
+        needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { Error } {
+    if path.len() > 16384 { fail .Limit }
+    let parts: Vec<str> = []
+    for part in std.text.split(path, "/") {
+        if part.is_empty() || part == "." { continue }
+        if part == ".." { fail .Denied }
+        if part.len() > 512 || parts.len() >= 64 { fail .Limit }
+        parts.push(part.clone())
+    }
+    let paths = [ScPath { remote: true, path: if path.starts_with("/") { "/" } else { "." } }]
+    for i in 0..parts.len() {
+        let dir = i + 1 < parts.len() || path.ends_with("/")
+        let next: Vec<ScPath> = []
+        let pattern = sc_compile(parts[i])
+        for parent in paths {
+            if !sc_pattern(parts[i]) {
+                sc_candidate(mut c, mut io, mut budget, parent.child(parts[i])?, dir, mut next)?
+                continue
+            }
+            if budget.dirs == 0 { fail .Limit }
+            budget.dirs -= 1
+            for item in c.entries(mut io, parent.path)? {
+                if sc_match(pattern, item.name) {
+                    sc_candidate(mut c, mut io, mut budget, parent.child(item.name)?, dir, mut next)?
+                } else {
+                    if budget.entries == 0 { fail .Limit }
+                    budget.entries -= 1
+                }
+            }
+        }
+        if next.is_empty() { fail .Invalid }
+        paths = next
+    }
+    paths
+}
+
+fn sc_sources(mut c: ScClient, mut io: SshIo, paths: Vec<ScPath>) -> Vec<ScPath>
+        needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { Error } {
+    let out: Vec<ScPath> = []
+    let budget = ScBudget {}
+    for source in paths {
+        if source.remote && sc_pattern(source.path) {
+            for item in sc_expand(mut c, mut io, mut budget, source.path)? { out.push(item.clone()) }
+        } else { out.push(source.clone()) }
+        if out.len() > 100000 { fail .Limit }
+    }
+    out
+}

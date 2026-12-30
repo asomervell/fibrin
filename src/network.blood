@@ -3,6 +3,7 @@ namespace fibrin
 /// One owned endpoint. Poll turn() frequently to drive discovery, handshake,
 /// retransmission and socket I/O. Close consumes all session state and sockets.
 pub struct Network {
+    priv log: AccessLog = AccessLog {}
     priv link: Link
     priv local: Local
     priv peers: Vec<Peer>
@@ -22,6 +23,7 @@ pub struct Config {
     pub allow: Vec<str> = []
     pub ports: Vec<u16> = []
     pub any_port: bool = false
+    pub exit_node: bool = false
     pub advertise: str = ""
     pub relay_only: bool = false
     pub local_relay: bool = false
@@ -73,8 +75,9 @@ pub fn Network.open(cfg: Config) -> Network
     let ports: Set<u16> = Set.new()
     for port in cfg.ports { let _ = ports.insert(port) }
     let streams = Streams.new(l.node)
+    if cfg.exit_node && !client { streams.enable_exit() }
     let network = Network { link, local: l, peers, restricted: !cfg.allow.is_empty(), allow, listeners: ports,
-                            any_port: cfg.any_port, address, streams }
+                            any_port: cfg.any_port || cfg.exit_node, address, streams }
     for key in cfg.allow {
         if key != "none" { network.set_access(key, .Grant) }
     }
@@ -82,7 +85,7 @@ pub fn Network.open(cfg: Config) -> Network
 }
 
 pub fn Network.close(move n: Network) needs { std.sys.Net } {
-    let Network { link, local, peers, restricted: _, allow: _, listeners: _, any_port: _, address: _, streams: _ } = move n
+    let Network { link, local, peers, .. } = move n
     link.close()
     local.wipe()
     for i in 0..peers.len() { peers[i].forget() }
@@ -141,13 +144,19 @@ priv fn Network.hello(mut n: Network, src: Vec<u8>, bytes: [u8], now: u64)
         return
     }
     let .Some(h) = read_meow(bytes) else { return }
-    if h.node != src || (n.restricted && !n.allow.contains("nodekey:${std.enc.hex_str(src)}")) { return }
+    if h.node != src { return }
+    let key = "nodekey:${std.enc.hex_str(src)}"
+    if n.restricted && !n.allow.contains(key) {
+        n.log.admission(key, false)
+        return
+    }
     let i = n.lookup(src) ?? n.peers.len()
     if i == n.peers.len() {
         if i >= 128 { return }
         n.peers.push(Peer { node: src.clone(), disco: as_key(h.disco) })
     }
     if n.peers[i].instance != h.instance {
+        n.log.admission(key, true)
         n.streams.revoke(src)
         n.peers[i].forget()
         n.peers[i].instance = h.instance
@@ -166,6 +175,9 @@ priv fn Network.deliver(mut n: Network, i: u64, data: [u8], ep: Option<std.sys.S
         needs { std.sys.Net, std.sys.Random } fails { Error } {
     let .Some(pkt) = n.peers[i].process(n.local, mut n.link, data, ep, now)? else { return }
     let allowed = !n.local.client && (n.any_port || n.listeners.contains(pkt.target))
+    if n.log.enabled && !allowed && pkt.protocol == 6 && pkt.flags & 23 == 2 && n.log.messages.len() < 256 {
+        n.log.messages.push("[conn] refused proto=tcp port=${pkt.target}")
+    }
     if n.streams.receive(n.peers[i].node, pkt, allowed, now) is .Some(id) { incoming.push(id) }
 }
 
@@ -199,7 +211,7 @@ priv fn Network.datagram(mut n: Network, ep: std.sys.SocketAddr, data: [u8], now
 priv fn Network.receive(mut n: Network, now: u64, mut incoming: Vec<u64>)
         needs { std.sys.Net, std.sys.Random } fails { Error } {
     for count in 0..128 {
-        let f = n.link.relay.poll() catch { _ => fail .Network }
+        let f = n.link.relay_packet()?
         let .Some(frame) = f else { break }
         if is_meow(frame.data) {
             n.hello(frame.source, frame.data, now)?
@@ -221,7 +233,9 @@ pub fn Network.turn(mut n: Network) -> Vec<u64>
         needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { Error } {
     let now = clock_ms()
     let incoming: Vec<u64> = []
-    n.link.step()?
+    n.link.step(n.local.key, now) catch { e => {
+        if n.link.retry.phase != .Exhausted || !n.has_direct_path(now) { fail e }
+    } }
     if !n.local.client {
         let i = n.peers.len()
         while i > 0 {

@@ -1,0 +1,74 @@
+namespace fibrin
+
+priv fn agent_fixture(seed: [u8; 32]) -> Vec<u8> {
+    let blob: Vec<u8> = []
+    ssh_string(mut blob, "ssh-ed25519")
+    ssh_string(mut blob, std.crypto.ed25519_public(seed))
+    blob
+}
+
+test "SSH agent ignores unsupported and duplicate identities and rejects invalid framing" {
+    let blob = agent_fixture([6u8; 32])
+    let response: Vec<u8> = [12]
+    response.push_u32_be(3)
+    for key in [blob.clone(), std.bytes.of_str("unsupported"), blob.clone()] {
+        ssh_string(mut response, key)
+        ssh_string(mut response, [255u8])
+    }
+    let keys = agent_keys(response)?
+    assert keys.len() == 1 && keys[0] == blob
+    response.push(0)
+    assert (try agent_keys(response)) is .Err(.Invalid)
+    assert (try agent_keys([12u8, 0, 0, 0, 1])) is .Err(.Invalid)
+    assert (try agent_keys([12u8, 255, 255, 255, 255])) is .Err(.Limit)
+}
+
+test "SSH agent signs the session-bound login and never passes through agent frames" {
+    provide { std.sys.Host } {
+        let (client, server) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move client)
+        defer std.sys.Net.close_quiet(move server)
+        let seed = [5u8; 32]
+        let blob = agent_fixture(seed)
+        let sid = [42u8; 32]
+        let user = "runner"
+        let login = agent_login_request(blob, "ssh-ed25519", user)
+        let transcript: Vec<u8> = []
+        ssh_string(mut transcript, sid)
+        transcript.push_bytes(login)
+        let sig: Vec<u8> = []
+        ssh_string(mut sig, "ssh-ed25519")
+        ssh_string(mut sig, std.crypto.ed25519_sign_bytes(seed, transcript))
+        let response: Vec<u8> = [14]
+        ssh_string(mut response, sig)
+        let frame: Vec<u8> = []
+        ssh_string(mut frame, response)
+        std.sys.Net.send(server, frame)?
+        let request = agent_signed(client, blob, sid, user, clock_ms() + 1000)?
+        let auth = ssh_auth_load("ssh-ed25519 ${std.enc.base64_str(blob, .Standard)}")?
+        assert auth.verify(sid, request) == 2
+        assert auth.verify([0u8; 32], request) == 0
+        let sent = std.bytes.Bytes.new()
+        let n = std.sys.Net.recv_upto(server, mut sent, 4096)?
+        let c = SshCursor { data: std.slice.to_vec(sent.view_of()) }
+        assert c.word()?.to_u64() == n - 4 && c.byte()? == 13
+        assert c.block()? == blob && c.block()? == transcript
+        assert c.word()? == 0
+        c.end()?
+        std.sys.Net.send(server, frame)?
+        assert (try agent_signed(client, blob, sid, "someone", clock_ms() + 1000)) is .Err(.Invalid)
+    }
+}
+
+test "SSH agent declines, oversized responses and stalled agents fail closed" {
+    provide { std.sys.Host } {
+        let (client, server) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move client)
+        defer std.sys.Net.close_quiet(move server)
+        std.sys.Net.send(server, [0u8, 0, 0, 1, 5])?
+        assert (try agent_call(client, [11u8], clock_ms() + 1000)) is .Err(.Denied)
+        std.sys.Net.send(server, [0u8, 4, 0, 1])?
+        assert (try agent_call(client, [11u8], clock_ms() + 1000)) is .Err(.Limit)
+        assert (try agent_call(client, [11u8], clock_ms() + 5)) is .Err(.Timeout)
+    }
+}

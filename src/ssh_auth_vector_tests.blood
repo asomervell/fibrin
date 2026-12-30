@@ -1,0 +1,56 @@
+namespace fibrin
+
+// SSH userauth signatures made with disposable OpenSSH keys and OpenSSL.
+// Only public records and signed SSH_MSG_USERAUTH_REQUEST packets retained.
+
+test "SSH auth accepts OpenSSH rsa-sha2-256 keys and checks OpenSSL signatures" {
+    provide { std.sys.Host } {
+        let line = "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQDNf5Khn30Z1u/4pTA0mI0wLHb3Ur9Pyg0LP3HTky7h7XfKET8CuLZNn3xaxwrUOk+KUAA9/l6Sj9RC2lotqaEseG5jZnf31CacBGd7upwKBXhw7V0RHsT1h6rG/dQpv2kFYEuirYD16xPICP2knvHFCe8JpEML+vn1P+ECa5DfzEaBnqD4u57FFrzCz0zjcMrc2F/F1nojv/aDUBKiX15zT+aUyRtyCtjqOOZzX6cwJeU/rb1UHfBYsdQ0yRa7tKfsoPHXp2uIcTFE2XSM2NSWFNts61v52ZHolL/xyQMMfFQshKZLHjKPB3bCmoTBfZywXOfDgTisk26CJq7tZB8f"
+        let auth = ssh_auth_load(line)?
+        let data = "MgAAAAR0ZXN0AAAADnNzaC1jb25uZWN0aW9uAAAACXB1YmxpY2tleQEAAAAMcnNhLXNoYTItMjU2AAABFwAAAAdzc2gtcnNhAAAAAwEAAQAAAQEAzX+SoZ99Gdbv+KUwNJiNMCx291K/T8oNCz9x05Mu4e13yhE/Ari2TZ98WscK1DpPilAAPf5eko/UQtpaLamhLHhuY2Z399QmnARne7qcCgV4cO1dER7E9Yeqxv3UKb9pBWBLoq2A9esTyAj9pJ7xxQnvCaRDC/r59T/hAmuQ38xGgZ6g+LuexRa8ws9M43DK3NhfxdZ6I7/2g1ASol9ec0/mlMkbcgrY6jjmc1+nMCXlP629VB3wWLHUNMkWu7Sn7KDx16driHExRNl0jNjUlhTbbOtb+dmR6JS/8ckDDHxULISmSx4yjwd2wpqEwX2csFznw4E4rJNugiau7WQfHwAAARQAAAAMcnNhLXNoYTItMjU2AAABAHztk82tPkBkl0LyuC2evj3EH6Yr8qKtOU0jTlTcj/2uNlairfvzQHClJGcug8MjCu/1mvnKJG2w8hUNln49lGYhM2e+VnJST5bFTcdPXq/MJtz+P/kREgF5RTSOvh+FXnLaBM/W39oIRDP8VqH5Zar8sKijnpPXfFzEGK8Jae+EH0MMWhuVaAZ15nQqFbhZZp9ZUSw1RY88fGoxjMvPjqpBX1qxVskU5AbpH9iTEiavXNeyPbWqLhBM+/iuHKEWZQzJcqafNT/OMN8yQAPYOfSBkFG4AsXOOUxYmyiMkYBv0GhDN/63D/pT4nT+pMEs7vttzxsocYbn7wdMb6MOrps="
+        let message = std.enc.base64_decode_vec(data, .Standard)?
+        assert auth.verify([8u8; 32], message) == 2
+        assert auth.verify([9u8; 32], message) == 0
+        message[message.len()-1] ^= 1
+        assert auth.verify([8u8; 32], message) == 0
+    }
+}
+
+test "SSH auth accepts OpenSSH rsa-sha2-512 keys and checks OpenSSL signatures" {
+    provide { std.sys.Host } {
+        let line = "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQDNf5Khn30Z1u/4pTA0mI0wLHb3Ur9Pyg0LP3HTky7h7XfKET8CuLZNn3xaxwrUOk+KUAA9/l6Sj9RC2lotqaEseG5jZnf31CacBGd7upwKBXhw7V0RHsT1h6rG/dQpv2kFYEuirYD16xPICP2knvHFCe8JpEML+vn1P+ECa5DfzEaBnqD4u57FFrzCz0zjcMrc2F/F1nojv/aDUBKiX15zT+aUyRtyCtjqOOZzX6cwJeU/rb1UHfBYsdQ0yRa7tKfsoPHXp2uIcTFE2XSM2NSWFNts61v52ZHolL/xyQMMfFQshKZLHjKPB3bCmoTBfZywXOfDgTisk26CJq7tZB8f"
+        let auth = ssh_auth_load(line)?
+        let data = "MgAAAAR0ZXN0AAAADnNzaC1jb25uZWN0aW9uAAAACXB1YmxpY2tleQEAAAAMcnNhLXNoYTItNTEyAAABFwAAAAdzc2gtcnNhAAAAAwEAAQAAAQEAzX+SoZ99Gdbv+KUwNJiNMCx291K/T8oNCz9x05Mu4e13yhE/Ari2TZ98WscK1DpPilAAPf5eko/UQtpaLamhLHhuY2Z399QmnARne7qcCgV4cO1dER7E9Yeqxv3UKb9pBWBLoq2A9esTyAj9pJ7xxQnvCaRDC/r59T/hAmuQ38xGgZ6g+LuexRa8ws9M43DK3NhfxdZ6I7/2g1ASol9ec0/mlMkbcgrY6jjmc1+nMCXlP629VB3wWLHUNMkWu7Sn7KDx16driHExRNl0jNjUlhTbbOtb+dmR6JS/8ckDDHxULISmSx4yjwd2wpqEwX2csFznw4E4rJNugiau7WQfHwAAARQAAAAMcnNhLXNoYTItNTEyAAABAGtHiBMILJFyqliJxLgS8Cy3UyhxH8/058raEcrAvPx1AZ3ogGRmcMYaUjl9rBruKPPQlBX1TO2fdJjnBdrRogRFhOIBmyRoqivlK9I2X7hMHkBbp42Ew5R9wFiRvtC1bkXq0XyVi313zTYpWuc6ke4mwFDM8s78+hVfwxJSV7PL45SSi1j5cc+oBTEws38k8PC40bzwWt7KizSr3AgvRTs1Ms+0lDrisyt0/V6uQVhvFxW4dfPgoNgbIQ/2Yl96L1djRRyBL9+Vi5y4yNYe4u8+D1q2LwtJvxDOeAxDRcEsd0ar8i8DKpGtmb0DN7XL8mSCethRMC9W/yxNe+Ik1vI="
+        let message = std.enc.base64_decode_vec(data, .Standard)?
+        assert auth.verify([8u8; 32], message) == 2
+        assert auth.verify([9u8; 32], message) == 0
+        message[message.len()-1] ^= 1
+        assert auth.verify([8u8; 32], message) == 0
+    }
+}
+
+test "SSH auth accepts OpenSSH ecdsa-sha2-nistp256 keys and checks OpenSSL signatures" {
+    provide { std.sys.Host } {
+        let line = "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBEtGIU0vs4zulWqb3HyoVY5thLbJiWtHSgcp/QnlAjB07T9lDM1ZHfa7ZHOO/oI3KH6TWwJP7yBT3uMJCJzAdsQ="
+        let auth = ssh_auth_load(line)?
+        let data = "MgAAAAR0ZXN0AAAADnNzaC1jb25uZWN0aW9uAAAACXB1YmxpY2tleQEAAAATZWNkc2Etc2hhMi1uaXN0cDI1NgAAAGgAAAATZWNkc2Etc2hhMi1uaXN0cDI1NgAAAAhuaXN0cDI1NgAAAEEES0YhTS+zjO6VapvcfKhVjm2EtsmJa0dKByn9CeUCMHTtP2UMzVkd9rtkc47+gjcofpNbAk/vIFPe4wkInMB2xAAAAGUAAAATZWNkc2Etc2hhMi1uaXN0cDI1NgAAAEoAAAAhAJ046sym5I+KZtsicGjXPWnZNRCA0NwUQGFBHV1W7pahAAAAIQCNzAxyELNaChIuvDYk12h1A9UyCbe1lodNCmjE9OcFjA=="
+        let message = std.enc.base64_decode_vec(data, .Standard)?
+        assert auth.verify([8u8; 32], message) == 2
+        assert auth.verify([9u8; 32], message) == 0
+        message[message.len()-1] ^= 1
+        assert auth.verify([8u8; 32], message) == 0
+    }
+}
+
+test "SSH auth accepts OpenSSH ecdsa-sha2-nistp384 keys and checks OpenSSL signatures" {
+    provide { std.sys.Host } {
+        let line = "ecdsa-sha2-nistp384 AAAAE2VjZHNhLXNoYTItbmlzdHAzODQAAAAIbmlzdHAzODQAAABhBElFyNMNtuYyA6AEei0Ast3OqfjvXbiwqqwhkDEw6ovX9AkavRKHLx+E0qlFDxVHkF6DdjpZlZVzrK2LdNaTu3SpqjDG7R3gCQww1YAVn095JWJ9xHmTxJ9GDUDakqwUbg=="
+        let auth = ssh_auth_load(line)?
+        let data = "MgAAAAR0ZXN0AAAADnNzaC1jb25uZWN0aW9uAAAACXB1YmxpY2tleQEAAAATZWNkc2Etc2hhMi1uaXN0cDM4NAAAAIgAAAATZWNkc2Etc2hhMi1uaXN0cDM4NAAAAAhuaXN0cDM4NAAAAGEESUXI0w225jIDoAR6LQCy3c6p+O9duLCqrCGQMTDqi9f0CRq9EocvH4TSqUUPFUeQXoN2OlmVlXOsrYt01pO7dKmqMMbtHeAJDDDVgBWfT3klYn3EeZPEn0YNQNqSrBRuAAAAhQAAABNlY2RzYS1zaGEyLW5pc3RwMzg0AAAAagAAADEAkswkb5r+Be/ttPO9q8zg1/ZrZu3koZ988rFrQEoJhnCAon9jYOqv9qn4puZBRDT7AAAAMQCCICB+dlW6udTWhdQqhlqkJG98KjrhiCds/O3u1dg+fFi4Y0TfCmLxLvMBWpDT0bU="
+        let message = std.enc.base64_decode_vec(data, .Standard)?
+        assert auth.verify([8u8; 32], message) == 2
+        assert auth.verify([9u8; 32], message) == 0
+        message[message.len()-1] ^= 1
+        assert auth.verify([8u8; 32], message) == 0
+    }
+}

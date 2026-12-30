@@ -1,0 +1,34 @@
+namespace fibrin
+
+fn sc_terminal() -> bool needs { std.sys.Tty } {
+    let stderr = std.os.from_raw(2)
+    defer { let _ = std.os.into_raw(move stderr) }
+    (try std.sys.Tty.winsize(stderr)) is .Ok(_)
+}
+
+fn sc_label(source: str) -> str {
+    let name = std.path.file_name(source) ?? "file"
+    if name.len() > 32 || !sc_leaf(name) { return "file" }
+    for ch in name.chars() {
+        if ch >= 0x202a && ch <= 0x202e || ch >= 0x2066 && ch <= 0x2069 { return "file" }
+    }
+    name
+}
+
+fn sc_percent(at: u64, size: u64) -> u64 {
+    if at >= size { return 100 }
+    std.num.min(99, (at.to_f64() * 100.0 / size.to_f64()).to_u64())
+}
+
+// Throttle updates on fast transfers. Report completion only after close,
+// rename and metadata updates. Losing stderr must not lose the transfer.
+fn ScClient.progress(mut c: ScClient, source: str, at: u64, size: u64, done: bool)
+        needs { std.sys.Clock, std.sys.Stdio } {
+    if !c.terminal || !done && at >= size { return }
+    let now = clock_ms()
+    if !done && at != 0 && now < c.next_update { return }
+    c.next_update = now + 250
+    let end = if done { "\n" } else { "" }
+    let line = "\r${sc_label(source)}  ${sc_percent(at, size)}%  $at/$size bytes$end"
+    if (try std.sys.Stdio.write_err_bytes(line)) is .Err(_) { c.terminal = false }
+}

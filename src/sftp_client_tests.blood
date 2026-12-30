@@ -1,0 +1,77 @@
+namespace fibrin
+
+test "SFTP client distinguishes remote paths and local colons" {
+    assert sc_remote("example.com:foo/bar") == .Some(("example.com", "foo/bar"))
+    assert sc_remote("tcBLOB:") == .Some(("tcBLOB", ""))
+    for arg in ["foo", "./dir:with:colons", "C:/Users/foo", "C:\\Users\\foo", ":leading"] {
+        assert sc_remote(arg).is_none()
+    }
+    assert copy_address("cp", ["-rp", "dir", "b.example:"]) == .Some("b.example")
+    assert copy_address("ls", ["-l", "b.example"]) == .Some("b.example")
+    assert copy_address("cp", ["-P", "5000", "-i", "key", "a.example:a", "a.example:b", "dest"]) == .Some("a.example")
+    assert copy_port("cp", ["-P2222", "a", "a.example:b"]) == .Some("2222")
+    assert copy_identity("cp", ["-i", "mine", "a", "a.example:b"]) == .Some("mine")
+    assert copy_address("cp", ["a", "b"]).is_none()
+    assert copy_address("cp", ["host.example:a", "other.example:b"]).is_none()
+    assert copy_address("cp", ["-P", "0", "a", "b.example:"]).is_none()
+    assert copy_address("cp", ["foo", "tc%:file"]).is_none()
+    assert copy_address("cp", ["example.com:"]).is_none()
+    assert copy_address("ls", ["-r", "a.example:"]).is_none()
+}
+
+test "SFTP client refuses directory traversal, malformed replies and control names" {
+    for name in ["", ".", "..", "/root", "dir/file", "dir\\name", "x\n", "a\t", "a\u{1b}b"] {
+        assert !sc_leaf(name)
+    }
+    assert sc_leaf("hello 🌎")
+    assert (try sc_reply([101, 0, 0, 0, 2, 0, 0, 0, 0], 1)) is .Err(.Invalid)
+    assert (try sc_reply([101, 0, 0, 0, 1], 1)) is .Err(.Invalid)
+    assert (try sc_reply([0, 0, 0, 0, 1], 1)) is .Err(.Invalid)
+    let p = ScPacket { data: [255, 255, 255, 255] }
+    assert (try p.take()) is .Err(.Invalid)
+    assert sc_mode(33188) == "-rw-r--r--"
+    assert sc_mode(16877) == "drwxr-xr-x"
+}
+
+test "SFTP client decodes 64-bit attributes and rejects truncated extensions" {
+    let p = ScPacket { data: [
+        128, 0, 0, 15,  0, 0, 0, 1,  0, 0, 0, 9,
+        0, 0, 0, 1,  0, 0, 0, 2,  0, 0, 129, 164,
+        0, 0, 0, 3,  0, 0, 0, 4,  0, 0, 0, 1,
+        0, 0, 0, 1, 97,  0, 0, 0, 2, 98, 99
+    ] }
+    let .Ok(a) = try p.attrs() else { assert false; return }
+    assert p.pos == p.data.len()
+    assert a.mode == 33188 && a.size == 4294967305 && a.mtime == 4
+    let truncated = ScPacket { data: p.data.slice(0, p.pos - 1) }
+    assert (try truncated.attrs()) is .Err(.Invalid)
+    let unknown = ScPacket { data: [0, 0, 0, 16] }
+    assert (try unknown.attrs()) is .Err(.Invalid)
+    let huge = ScPacket { data: [128, 0, 0, 0,  0, 0, 1, 1] }
+    assert (try huge.attrs()) is .Err(.Limit)
+}
+
+test "SFTP client matches remote glob components without a shell" {
+    assert sc_match(sc_compile("*.txt"), "hello world.txt")
+    assert !sc_match(sc_compile("*.txt"), ".hidden.txt")
+    assert sc_match(sc_compile(".*.txt"), ".hidden.txt")
+    assert sc_match(sc_compile("[a-z][!0-9]?"), "bg🌎")
+    assert !sc_match(sc_compile("[a-z][!0-9]?"), "a9x")
+    assert sc_match(sc_compile("file[0-9].txt"), "file3.txt")
+    assert sc_match(sc_compile("[]a]"), "]")
+    assert sc_match(sc_compile("file[.txt"), "file[.txt")
+    assert sc_match(sc_compile("\\*\\?"), "*?")
+    assert sc_match(sc_compile("a*b*c*d"), "abbbbcxyzcd")
+    assert !sc_match(sc_compile("a*a*a*a*a*a*a*a*b"), "aaaaaaaaaaaaaaaaaa")
+    assert sc_match(sc_compile("$(echo hi);*"), "$(echo hi);file")
+    assert !sc_match(sc_compile("*"), "../unsafe")
+    assert !sc_match(sc_compile(".*"), "..")
+}
+
+test "SFTP client reports byte counts and escapes terminal control characters" {
+    assert sc_label("sub/file.txt") == "file.txt"
+    assert sc_label("bad\u{1b}[1m") == "file"
+    assert sc_percent(7, 10) == 70
+    assert sc_percent(0, 0) == 100
+    assert sc_percent(9223372036854775806, 9223372036854775807) == 99
+}

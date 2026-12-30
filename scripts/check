@@ -8,5 +8,10 @@ scripts/build
 "$compiler" --frozen lint
 "$compiler" --frozen test --engine native
 "$compiler" --frozen build roundtrip.main -o "$PWD/build/roundtrip"
+build/fibrin readme | cmp README.md -
 python3 -E tests/sdk.py
+python3 -E tests/commands.py
+python3 -E tests/agent.py "$@"
+python3 -E tests/services.py "$@"
+python3 -E tests/exit.py "$@"
 exec python3 -E tests/interop.py "$@"

@@ -1,0 +1,120 @@
+namespace fibrin
+
+priv fn service_env(s: Streams, id: u64) -> Vec<str> fails { Error } {
+    let .Some(i) = stream_get(s, id) else { fail .Closed }
+    let flow = s.slots[i].flow
+    let .Some(local) = exit_addr(flow.src, flow.source) else { fail .Invalid }
+    let .Some(remote) = exit_addr(flow.dst, flow.target) else { fail .Invalid }
+    ["TAILCAT_PEER_KEY=nodekey:${std.enc.hex_str(s.node(id))}",
+     "TAILCAT_LOCAL_ADDR=${local.text()}", "TAILCAT_REMOTE_ADDR=${remote.text()}"]
+}
+
+priv fn ServiceFlow.work(mut f: ServiceFlow)
+        needs { std.sys.Process, std.sys.ProcSys, std.sys.Stdio, std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+    if f.ch.tx.len() + f.ch.stderr.len() >= 1048576 || f.status.is_some() || f.ch.closed { return }
+    if f.child.try_pop() is .Some(p) {
+        let ready = p.writable()
+        let data: Vec<u8> = if ready { std.mem.take(mut f.ch.rx) } else { [] }
+        let r = try p.turn(data, ready && f.ch.eof)
+        if f.raw && p.out_eof { f.ch.sent_eof = true }
+        f.child.push_linear(move p)
+        let .Ok(output) = r else { fail .Closed }
+        f.ch.tx.push_bytes(output.out)
+        if f.raw {
+            if !output.err.is_empty() { std.sys.Stdio.write_err_bytes(output.err) catch { _ => fail .Closed } }
+        } else { f.ch.stderr.push_bytes(output.err) }
+        f.status = output.status
+    } else if f.files.try_pop() is .Some(files) {
+        let r = try files.feed(f.ch.rx)
+        f.files.push_linear(move files)
+        let .Ok(data) = r else { fail .Invalid }
+        f.ch.rx.clear()
+        f.ch.tx.push_bytes(data)
+        if f.ch.eof { f.status = .Some(0) }
+    }
+}
+
+priv fn ServiceFlow.send_result(mut f: ServiceFlow) needs { std.sys.Random } fails { Error } {
+    if !f.ch.closed {
+        let .Some(status) = f.status else { return }
+        if !f.ch.tx.is_empty() || !f.ch.stderr.is_empty() { return }
+        let msg = ssh_request(f.ch.remote, "exit-status", false)
+        msg.push_u32_be(status)
+        f.wire.send(msg)?
+        f.wire.send(channel_msg(96, f.ch.remote))?
+    }
+    f.wire.send(channel_msg(97, f.ch.remote))?
+    f.ch.sent_close = true
+}
+
+priv fn ServiceFlow.raw_turn(mut f: ServiceFlow, mut s: Streams, policy: ServicePolicy)
+        needs { std.sys.Process, std.sys.ProcSys, std.sys.Stdio, std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+    if !f.started {
+        let p = proc_open(policy.argv, f.env, false, 80, 24)?
+        f.child.push_linear(move p)
+        f.started = true
+    }
+    if f.ch.rx.is_empty() {
+        if s.read(f.id) is .Some(data) { f.ch.rx = data }
+        f.ch.eof = s.eof(f.id)
+    }
+    f.work()?
+    if s.writable(f.id) && !f.ch.tx.is_empty() {
+        if !s.send(f.id, f.ch.tx) { fail .Limit }
+        f.ch.tx.clear()
+    }
+    if f.ch.tx.is_empty() && f.ch.sent_eof { s.finish(f.id) }
+    if f.ch.tx.is_empty() && f.status.is_some() { f.ch.sent_close = true }
+}
+
+priv fn ServiceFlow.drive(mut f: ServiceFlow, mut s: Streams, policy: ServicePolicy, now: u64)
+        -> bool needs { std.sys.Process, std.sys.ProcSys, std.sys.Stdio, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+    if s.closed(f.id) { return false }
+    if f.closing != 0 { return now < f.closing + 10000 }
+    if !f.started && now > f.since + 30000 { fail .Timeout }
+    if !s.ready(f.id) { return true }
+    if f.raw { f.raw_turn(mut s, policy)? }
+    else if s.writable(f.id) {
+        if s.read(f.id) is .Some(data) {
+            for msg in f.wire.feed(data)? { f.packet(policy, msg)? }
+        } else if s.eof(f.id) { return false }
+        f.work()?
+        if f.opened && f.wire.ready() {
+            f.wire.drain_channel(mut f.ch)?
+            f.send_result()?
+        }
+        f.wire.flush_to(mut s, f.id)?
+    }
+    if f.ch.sent_close {
+        s.finish(f.id)
+        f.closing = now
+    }
+    true
+}
+
+fn new_service(mut jobs: Vec<ServiceFlow>, s: Streams, id: u64, raw: bool, now: u64)
+        needs { std.sys.Random } fails { Error } {
+    if jobs.len_linear() >= 64 { fail .Limit }
+    let env = service_env(s, id)?
+    let wire = ssh_start(true)?
+    jobs.push_linear(ServiceFlow { id, raw, wire, env, since: now,
+        child: Vec.new_linear<ProcPipe>(), files: Vec.new_linear<SftpServer>() })
+}
+
+fn service_turn(mut jobs: Vec<ServiceFlow>, mut s: Streams, policy: ServicePolicy, now: u64, verbose: bool)
+        needs { std.sys.Process, std.sys.ProcSys, std.sys.Stdio, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let keep = Vec.new_linear<ServiceFlow>()
+    while jobs.try_pop() is .Some(f) {
+        let r = try f.drive(mut s, policy, now)
+        if r is .Ok(true) { keep.push_linear(move f) }
+        else {
+            if r is .Err(e) {
+                if verbose { std.sys.Stdio.eprintln("service failed: $e") }
+                pump_abort(mut s, f.id)
+            } else { s.remove(f.id) }
+            f.close()
+        }
+    }
+    let empty = std.mem.replace(mut jobs, move keep)
+    empty.drain_with { move f => f.close() }
+}

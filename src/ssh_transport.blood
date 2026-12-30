@@ -1,0 +1,491 @@
+namespace fibrin
+
+// SSH transport for one authenticated Fibrin stream. The outer tunnel binds
+// the peer identity. The inner host signature binds both KEXINIT transcripts
+// and both ephemeral keys to the exchange (RFC 4253, 5656, 8709 and 8731).
+priv const ST_VERSION: str = "SSH-2.0-Fibrin"
+priv const ST_HYBRID: str = "mlkem768x25519-sha256"
+priv const ST_CURVE: str = "curve25519-sha256"
+priv const ST_HOST: str = "ssh-ed25519"
+priv const ST_CIPHER: str = "aes128-gcm@openssh.com"
+priv const ST_PACKET_LIMIT: u64 = 262144
+priv const ST_QUEUE_LIMIT: u64 = 4194304
+priv const ST_REKEY_LIMIT: u64 = 1073741824
+
+@derive(Copy, std.Eq)
+priv enum StPhase { Banner, Init, Exchange, Keys, Active, Closed }
+
+priv struct StCipher {
+    key: Vec<u8> = []
+    iv: Vec<u8> = []
+    count: u64 = 0
+}
+
+struct SshTransport {
+    priv server: bool
+    priv host: [u8; 32] = [0; 32]
+    priv remote_host: Vec<u8> = []
+    priv private_key: [u8; 32] = [0; 32]
+    priv phase: StPhase = .Banner
+    priv session: Vec<u8> = []
+    priv pq: bool = false
+    priv kem_private: Vec<u8> = []
+    priv client_init: Vec<u8> = []
+    priv peer_banner: Vec<u8> = []
+    priv banner_size: u64 = 0
+    priv local_init: Vec<u8> = []
+    priv remote_init: Vec<u8> = []
+    priv next_rx: StCipher = StCipher {}
+    priv rx: StCipher = StCipher {}
+    priv tx: StCipher = StCipher {}
+    priv input: std.bytes.Bytes
+    priv output: Vec<u8> = []
+    priv pending: Vec<Vec<u8>> = []
+    priv queued: u64 = 0
+    priv skip: bool = false
+    priv ext_info: bool = false
+}
+
+priv fn StCipher.clear(mut c: StCipher) {
+    c.key.zeroize()
+    c.iv.zeroize()
+    c.key.clear()
+    c.iv.clear()
+    c.count = 0
+}
+
+fn SshTransport.wipe(mut t: SshTransport) {
+    t.phase = .Closed
+    t.rx.clear()
+    t.tx.clear()
+    t.next_rx.clear()
+    t.client_init.clear()
+    t.kem_private.zeroize()
+    t.kem_private.clear()
+    std.mem.volatile_zero(mut t.private_key)
+    std.mem.volatile_zero(mut t.host)
+    t.input.zeroize()
+    t.output.zeroize()
+    t.output.clear()
+    for i in 0..t.pending.len() { t.pending[i].zeroize() }
+    t.pending.clear()
+    t.session.clear()
+}
+
+fn SshTransport.ready(t: SshTransport) -> bool { t.phase == .Active }
+fn SshTransport.outgoing(mut t: SshTransport) -> Vec<u8> { std.mem.take(mut t.output) }
+fn SshTransport.session_id(t: SshTransport) -> Vec<u8> { t.session.clone() }
+
+priv fn st_put(mut data: Vec<u8>, bytes: [u8]) {
+    data.push_u32_be(bytes.len().to_u32())
+    data.push_bytes(bytes)
+}
+
+priv fn st_get(data: [u8], mut at: u64) -> Vec<u8> fails { Error } {
+    if at + 4 > data.len() { fail .Handshake }
+    let n = std.bytes.load_u32_be(data, at).to_u64()
+    at += 4
+    if n > data.len() - at { fail .Handshake }
+    at += n
+    std.slice.to_vec(data[(at-n)..at])
+}
+
+priv fn st_blob(data: [u8]) -> Vec<u8> {
+    let body: Vec<u8> = []
+    st_put(mut body, ST_HOST)
+    st_put(mut body, data)
+    body
+}
+
+priv fn st_unwrap(blob: [u8], size: u64) -> Vec<u8> fails { Error } {
+    let off: u64 = 0
+    if !std.slice.eq(st_get(blob, mut off)?, ST_HOST) { fail .Handshake }
+    let data = st_get(blob, mut off)?
+    if off != blob.len() || data.len() != size { fail .Handshake }
+    data
+}
+
+// RFC 5647. The packet length is AAD. Only the final 64 bits of the
+// initial IV are incremented. No counter or key is shared across directions.
+priv fn StCipher.advance(mut c: StCipher, size: u64) fails { Error } {
+    if c.count > 2 * ST_REKEY_LIMIT { fail .Limit }
+    c.count += size
+    for i in 0..8 {
+        let pos = 11 - i
+        c.iv[pos] = c.iv[pos].wrapping_add(1)
+        if c.iv[pos] != 0 { return }
+    }
+    fail .Limit
+}
+
+priv fn SshTransport.packet(mut t: SshTransport, data: [u8]) needs { std.sys.Random } fails { Error } {
+    if data.is_empty() || data.len() > ST_PACKET_LIMIT - 32 || t.output.len() + data.len() + 48 > ST_QUEUE_LIMIT {
+        fail .Limit
+    }
+    let clear = t.tx.key.is_empty()
+    let block: u64 = if clear { 8 } else { 16 }
+    let size = data.len() + (if clear { 5 } else { 1 })
+    let pad = block - size % block
+    if pad < 4 { pad += block }
+    let plain: Vec<u8> = [pad.to_u8()]
+    defer plain.zeroize()
+    plain.push_bytes(data)
+    plain.push_bytes(fresh(pad)?)
+    let header: Vec<u8> = []
+    header.push_u32_be(plain.len().to_u32())
+    if clear {
+        t.output.push_bytes(header)
+        t.output.push_bytes(plain)
+        return
+    }
+    let cipher = std.bytes.Bytes.new()
+    std.crypto.aes_gcm_seal(t.tx.key, t.tx.iv, header, plain, mut cipher) catch { _ => fail .Handshake }
+    t.tx.advance(plain.len())?
+    t.output.push_bytes(header)
+    t.output.push_bytes(cipher.view_of())
+}
+
+priv fn SshTransport.read_packet(mut t: SshTransport) -> Option<Vec<u8>> fails { Error } {
+    if t.input.len() < 4 { return .None }
+    let n = std.bytes.load_u32_be(t.input.view_of(), 0).to_u64()
+    let clear = t.rx.key.is_empty()
+    if n > ST_PACKET_LIMIT { fail .Limit }
+    if n < 6 || (clear && (n + 4) % 8 != 0) || (!clear && n % 16 != 0) { fail .Handshake }
+    let total = n + (if clear { 4 } else { 20 })
+    if t.input.len() < total { return .None }
+    let body = std.bytes.Bytes.new()
+    defer body.zeroize()
+    if clear {
+        body.push_bytes(t.input.view_range(4, total))
+    } else {
+        std.crypto.aes_gcm_open(t.rx.key, t.rx.iv, t.input.view_range(0, 4), t.input.view_range(4, total), mut body) catch { _ => fail .Handshake }
+        t.rx.advance(n)?
+    }
+    t.input.consume(total)
+    let pad = body.view_of()[0].to_u64()
+    if pad < 4 || pad + 1 >= n { fail .Handshake }
+    .Some(std.slice.to_vec(body.view_range(1, n - pad)))
+}
+
+priv fn SshTransport.propose(mut t: SshTransport) needs { std.sys.Random } fails { Error } {
+    let msg: Vec<u8> = [20]
+    msg.push_bytes(fresh(16)?)
+    let kex = "$ST_HYBRID,$ST_CURVE"
+    if t.session.is_empty() {
+        if t.server { kex.push(",kex-strict-s-v00@openssh.com") }
+        else { kex.push(",kex-strict-c-v00@openssh.com") }
+    }
+    st_put(mut msg, kex)
+    st_put(mut msg, ST_HOST)
+    for option in [ST_CIPHER, "hmac-sha2-256", "none", ""] {
+        st_put(mut msg, option)
+        st_put(mut msg, option)
+    }
+    msg.push_bytes([0u8; 5])
+    t.packet(msg)?
+    t.local_init = msg
+}
+
+priv fn st_new(server: bool, host: [u8; 32]) -> SshTransport needs { std.sys.Random } fails { Error } {
+    let t = SshTransport { server, host, input: std.bytes.Bytes.new() }
+    errdefer t.wipe()
+    t.output.push_bytes(ST_VERSION)
+    t.output.push_bytes("\r\n")
+    t.propose()?
+    t
+}
+
+fn ssh_start_host(seed: [u8; 32]) -> SshTransport needs { std.sys.Random } fails { Error } {
+    st_new(true, seed)?
+}
+
+fn ssh_start(server: bool) -> SshTransport needs { std.sys.Random } fails { Error } {
+    if !server { return st_new(false, [0u8; 32])? }
+    let seed = fresh(32)?
+    defer seed.zeroize()
+    ssh_start_host(as_key(seed))?
+}
+
+priv fn SshTransport.banner(mut t: SshTransport) -> bool fails { Error } {
+    while true {
+        let end = std.bytes.find(t.input.view_of(), 0, t.input.len(), "\n")
+        if end >= 255 || t.banner_size + end > 8192 { fail .Limit }
+        if end == t.input.len() { return false }
+        let n = if end > 0 && t.input.view_of()[end-1] == 13 { end-1 } else { end }
+        let text = std.text.from_utf8_slice(t.input.view_range(0, n)) catch { _ => fail .Handshake }
+        t.input.consume(end + 1)
+        t.banner_size += end + 1
+        if !t.server && !text.starts_with("SSH-") { continue }
+        if !text.starts_with("SSH-2.0-") || text.len() <= 8 { fail .Handshake }
+        for c in text.chars() { if c < 32 || c == 127 { fail .Handshake } }
+        t.peer_banner = std.bytes.of_str(text)
+        t.phase = .Init
+        return true
+    }
+    false
+}
+
+// SSH selects the first mutually supported entry in the client's list.
+// Classic inner SSH is available for older SSH peers. The outer WireGuard
+// stream always requires the hybrid handshake before SSH can start.
+priv fn st_choose(server: bool, offered: Vec<str>) -> str fails { Error } {
+    if !server && offered.contains(ST_HYBRID) { return ST_HYBRID }
+    for alg in offered {
+        if alg == ST_HYBRID || alg == ST_CURVE { return alg.clone() }
+    }
+    fail .Handshake
+}
+
+priv fn SshTransport.client_exchange(mut t: SshTransport) needs { std.sys.Random } fails { Error } {
+    if t.pq {
+        let seed = fresh(64)?
+        defer seed.zeroize()
+        let .Some(kem) = kem_generate(seed) else { fail .Handshake }
+        t.kem_private = kem.private_key
+        t.client_init = kem.public_key
+    }
+    t.client_init.push_bytes(std.crypto.x25519_public(t.private_key))
+    let packet: Vec<u8> = [30]
+    st_put(mut packet, t.client_init)
+    t.packet(packet)?
+}
+
+priv fn SshTransport.negotiate(mut t: SshTransport, msg: [u8]) needs { std.sys.Random } fails { Error } {
+    if msg.len() < 62 || msg[0] != 20 { fail .Handshake }
+    let offset: u64 = 17
+    let mismatch = false
+    let required: Vec<str> = ["", ST_HOST, ST_CIPHER, ST_CIPHER, "", "", "none", "none", "", ""]
+    for i in 0..10 {
+        let raw = st_get(msg, mut offset)?
+        if raw.len() > 16384 { fail .Limit }
+        let field = std.text.from_utf8_slice(raw) catch { _ => fail .Handshake }
+        let names = std.text.split(field, ",")
+        if i == 0 {
+            required[0] = st_choose(t.server, names)?
+            t.pq = required[0] == ST_HYBRID
+        }
+        if !required[i].is_empty() && !names.contains(required[i]) { fail .Handshake }
+        if i < 2 && names[0] != required[i] { mismatch = true }
+        if i == 0 && t.server && t.session.is_empty() { t.ext_info = names.contains("ext-info-c") }
+    }
+    if offset + 5 != msg.len() { fail .Handshake }
+    t.skip = msg[offset] != 0 && mismatch
+    t.remote_init = std.slice.to_vec(msg)
+    let secret = fresh(32)?
+    defer secret.zeroize()
+    t.private_key = as_key(secret)
+    t.phase = .Exchange
+    if !t.server { t.client_exchange()? }
+}
+
+// RFC 8731 section 3.1. The X25519 output octets are interpreted in
+// network order, then encoded as a positive SSH mpint.
+priv fn st_mpint(secret: [u8; 32]) -> Vec<u8> {
+    let start: u64 = 0
+    while start < 32 && secret[start] == 0 { start += 1 }
+    let extra = start < 32 && secret[start] >= 128
+    let count: u32 = (32 - start).to_u32()
+    let data: Vec<u8> = []
+    data.push_u32_be(if extra { count + 1 } else { count })
+    if extra { data.push(0) }
+    data.push_bytes(secret[start..32])
+    data
+}
+
+priv fn st_hash(t: SshTransport, host: [u8], local: [u8], remote: [u8], secret: [u8]) -> [u8; 32] {
+    let transcript: Vec<u8> = []
+    defer transcript.zeroize()
+    if t.server {
+        st_put(mut transcript, t.peer_banner)
+        st_put(mut transcript, ST_VERSION)
+        st_put(mut transcript, t.remote_init)
+        st_put(mut transcript, t.local_init)
+        st_put(mut transcript, host)
+        st_put(mut transcript, remote)
+        st_put(mut transcript, local)
+    } else {
+        st_put(mut transcript, ST_VERSION)
+        st_put(mut transcript, t.peer_banner)
+        st_put(mut transcript, t.local_init)
+        st_put(mut transcript, t.remote_init)
+        st_put(mut transcript, host)
+        st_put(mut transcript, local)
+        st_put(mut transcript, remote)
+    }
+    transcript.push_bytes(secret)
+    std.crypto.sha256(transcript)
+}
+
+priv fn st_derive(k: [u8], h: [u8], label: u8, session: [u8], n: u64) -> Vec<u8> {
+    let hash = std.crypto.Sha256.new()
+    defer hash.wipe()
+    hash.update(k)
+    hash.update(h)
+    hash.update([label])
+    hash.update(session)
+    let bytes = hash.finish()
+    defer std.mem.volatile_zero(mut bytes)
+    std.slice.to_vec(bytes[0..n])
+}
+
+priv fn st_cipher(k: [u8], h: [u8], session: [u8], label: u8) -> StCipher {
+    StCipher { iv: st_derive(k, h, label, session, 12),
+               key: st_derive(k, h, label+2, session, 16) }
+}
+
+priv fn SshTransport.install(mut t: SshTransport, k: [u8], h: [u8])
+        needs { std.sys.Random } fails { Error } {
+    if t.session.is_empty() { t.session = std.slice.to_vec(h) }
+    t.packet([21])?
+    t.phase = .Keys
+    t.tx.clear()
+    t.tx = st_cipher(k, h, t.session, if t.server { 66 } else { 65 })
+    t.next_rx = st_cipher(k, h, t.session, if t.server { 65 } else { 66 })
+    t.client_init.clear()
+    t.kem_private.zeroize()
+    t.kem_private.clear()
+    std.mem.volatile_zero(mut t.private_key)
+    t.remote_init.clear()
+    t.local_init.clear()
+    if t.ext_info {
+        let ext: Vec<u8> = [7, 0, 0, 0, 1]
+        st_put(mut ext, "server-sig-algs")
+        st_put(mut ext, "rsa-sha2-512,rsa-sha2-256,ssh-ed25519,ecdsa-sha2-nistp256,ecdsa-sha2-nistp384,sk-ssh-ed25519@openssh.com,sk-ecdsa-sha2-nistp256@openssh.com")
+        t.packet(ext)?
+        t.ext_info = false
+    }
+}
+
+// RFC 10042, sections 2.3–2.5. Both wire values end with the X25519
+// public key. The hybrid K is an SSH string rather than an SSH mpint.
+priv fn st_secret(t: SshTransport, peer: [u8], mut local: Vec<u8>) -> Vec<u8>
+        needs { std.sys.Random } fails { Error } {
+    let prefix: u64 = if !t.pq { 0 } else if t.server { 1184 } else { 1088 }
+    if peer.len() != prefix + 32 { fail .Handshake }
+    let .Ok(dh) = try std.crypto.x25519_shared(t.private_key, as_key(peer[prefix..])) else { fail .Handshake }
+    defer std.mem.volatile_zero(mut dh)
+    if !t.pq { return st_mpint(dh) }
+    let kem = if t.server {
+        let seed = fresh(32)?
+        defer seed.zeroize()
+        let .Some(encap) = kem_encapsulate(peer[0..prefix], seed) else { fail .Handshake }
+        let reply = encap.ciphertext
+        reply.push_bytes(local)
+        local = reply
+        encap.secret
+    } else {
+        let .Some(key) = kem_decapsulate(t.kem_private, peer[0..prefix]) else { fail .Handshake }
+        key
+    }
+    defer kem.zeroize()
+    let hash = std.crypto.Sha256.new()
+    defer hash.wipe()
+    hash.update(kem)
+    hash.update(dh)
+    let combined = hash.finish()
+    defer std.mem.volatile_zero(mut combined)
+    let result: Vec<u8> = []
+    st_put(mut result, combined)
+    result
+}
+
+priv fn SshTransport.exchange(mut t: SshTransport, packet: [u8])
+        needs { std.sys.Random } fails { Error } {
+    if t.skip {
+        t.skip = false
+        return
+    }
+    if packet[0] != (if t.server { 30 } else { 31 }) { fail .Handshake }
+    let at: u64 = 1
+    let host = if t.server { st_blob(std.crypto.ed25519_public(t.host)) } else { st_get(packet, mut at)? }
+    let peer = st_get(packet, mut at)?
+    let local = if t.server { std.slice.to_vec(std.crypto.x25519_public(t.private_key)) } else { t.client_init.clone() }
+    let secret = st_secret(t, peer, mut local)?
+    defer secret.zeroize()
+    let h = st_hash(t, host, local, peer, secret)
+    if t.server {
+        if at != packet.len() { fail .Handshake }
+        let reply: Vec<u8> = [31]
+        st_put(mut reply, host)
+        st_put(mut reply, local)
+        st_put(mut reply, st_blob(std.crypto.ed25519_sign_bytes(t.host, h)))
+        t.packet(reply)?
+    } else {
+        let pubkey = st_unwrap(host, 32)?
+        let sig = st_unwrap(st_get(packet, mut at)?, 64)?
+        if at != packet.len() { fail .Handshake }
+        if !t.remote_host.is_empty() && pubkey != t.remote_host { fail .Handshake }
+        if std.crypto.ed25519_verify_bytes(as_key(pubkey), h, sig) != .Valid { fail .Handshake }
+        t.remote_host = pubkey
+    }
+    t.install(secret, h)?
+}
+
+priv fn SshTransport.activate(mut t: SshTransport, data: [u8])
+        needs { std.sys.Random } fails { Error } {
+    if data.len() != 1 || data[0] != 21 { fail .Handshake }
+    t.rx.clear()
+    t.rx = std.mem.replace(mut t.next_rx, StCipher {})
+    t.phase = .Active
+    let pending = std.mem.take(mut t.pending)
+    defer { for i in 0..pending.len() { pending[i].zeroize() } }
+    t.queued = 0
+    for message in pending { t.packet(message)? }
+}
+
+priv fn SshTransport.rekey(mut t: SshTransport) needs { std.sys.Random } fails { Error } {
+    t.propose()?
+    t.phase = .Init
+}
+
+fn SshTransport.send(mut t: SshTransport, data: [u8]) needs { std.sys.Random } fails { Error } {
+    if t.phase == .Closed { fail .Closed }
+    if t.session.is_empty() || t.rx.key.is_empty() { fail .Handshake }
+    errdefer t.wipe()
+    if data.is_empty() || data.len() > ST_PACKET_LIMIT - 32 { fail .Limit }
+    if t.ready() && t.tx.count >= ST_REKEY_LIMIT { t.rekey()? }
+    if t.ready() {
+        t.packet(data)?
+        return
+    }
+    if t.queued + data.len() > ST_QUEUE_LIMIT || t.pending.len() >= 1024 { fail .Limit }
+    t.queued += data.len()
+    t.pending.push(std.slice.to_vec(data))
+}
+
+priv fn SshTransport.dispatch(mut t: SshTransport, data: [u8], mut messages: Vec<Vec<u8>>)
+        needs { std.sys.Random } fails { Error } {
+    let kind = data[0]
+    if kind == 1 { fail .Closed }
+    if t.phase == .Active && kind == 20 { t.rekey()? }
+    // Packets already in flight when we initiated a rekey still belong to
+    // the old keys. During initial key exchange allow no extra messages.
+    if (t.phase == .Active || (t.phase == .Init && !t.session.is_empty())) && kind != 20 {
+        if kind == 2 || kind == 3 || kind == 4 { return }
+        if kind < 5 || (kind >= 20 && kind < 50) { fail .Handshake }
+        messages.push(std.slice.to_vec(data))
+        return
+    }
+    match t.phase {
+        .Init => t.negotiate(data)?
+        .Exchange => t.exchange(data)?
+        .Keys => t.activate(data)?
+        _ => fail .Handshake
+    }
+}
+
+fn SshTransport.feed(mut t: SshTransport, data: [u8]) -> Vec<Vec<u8>>
+        needs { std.sys.Random } fails { Error } {
+    if t.phase == .Closed { fail .Closed }
+    errdefer t.wipe()
+    if data.len() > ST_QUEUE_LIMIT - t.input.len() { fail .Limit }
+    t.input.push_bytes(data)
+    let messages: Vec<Vec<u8>> = []
+    if t.phase == .Banner && !t.banner()? { return messages }
+    while t.read_packet()? is .Some(packet) {
+        if messages.len() >= 4096 { fail .Limit }
+        t.dispatch(packet, mut messages)?
+    }
+    if t.ready() && t.rx.count >= ST_REKEY_LIMIT { t.rekey()? }
+    messages
+}

@@ -1,0 +1,193 @@
+namespace fibrin
+
+priv const CLI_MAP_FIXTURE: str = r#"{"Regions":{
+ "322":{"RegionCode":"lon","RegionName":"London","Nodes":[{"HostName":"uk.test"}]},
+ "7":{"RegionCode":"sfo","RegionName":"San Francisco","Nodes":[
+   {"HostName":"stun.test","STUNOnly":true},
+   {"HostName":"first.test","IPv4":"192.0.2.9","IPv6":"2001:db8::9","DERPPort":444},
+   {"HostName":"second.test","IPv6":"2001:db8::10"},
+   {"HostName":"third.test"}]},
+ "80":{"RegionCode":"san","RegionName":"San Diego","Nodes":[{"HostName":"ca.test"}]}
+}}"#
+
+test "CLI regions prefer exact code, then city substring, and sort the list by ID" {
+    let .Some(values) = map_decode(CLI_MAP_FIXTURE, -1) else { assert false
+        return }
+    assert cli_match_region(values, "SAN") == .Some(2)
+    assert cli_match_region(values, "RANcIS") == .Some(1)
+    assert cli_match_region(values, "list") is .None
+    assert cli_match_region(values, "missing") is .None
+    assert cli_region_label("foo\nbar") == "?"
+    provide { std.sys.Stdio.Capture } {
+        cli_list_regions(mut values)
+        assert std.sys.Stdio.Capture.stdout_bytes().is_empty()
+        let listed = std.sys.Stdio.Capture.stderr_text()?
+        assert listed == "    7 sfo San Francisco\n   80 san San Diego\n  322 lon London\n"
+    }
+}
+
+priv fn cli_test_region(c: Cli, url: str) -> CliRegion
+        needs { http.Client, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio } fails { Error } {
+    let .Ok(value) = cli_select_region(c, url) else { fail .Invalid }
+    value
+}
+
+test "CLI regions accept IDs, auto, and custom hosts without HTTP" {
+    provide { std.sys.Host } {
+        provide { http.Client.Stub(.empty()) } {
+            assert cli_test_region(Cli {}, "")?.id == -1
+            assert cli_test_region(Cli { r#region: "auto" }, "")?.id == -1
+            assert cli_test_region(Cli { r#region: "72700" }, "")?.id == 72700
+            assert cli_select_region(Cli { r#region: "0" }, "") is .Err(_)
+            assert cli_select_region(Cli { r#region: "2147483648" }, "") is .Err(_)
+            let hosts = cli_test_region(Cli { r#region: "a.test,b.test" }, "")?
+            assert hosts.id == 0 && hosts.regions.len() == 1
+            assert hosts.regions[0].Nodes[1].HostName == "b.test"
+            assert cli_custom_region("a.test,") is .None
+            assert cli_custom_region("https://a.test") is .None
+            assert http.ClientStubCtrl.requests().is_empty()
+        }
+    }
+}
+
+test "CLI regions pin a region at key creation and embed at most two DERP nodes" {
+    provide { std.sys.Host } {
+        provide { http.Client.Stub(.empty()) } {
+            http.ClientStubCtrl.on_get("/derpmap.json", 200, CLI_MAP_FIXTURE)
+            let fixed = cli_test_region(Cli { r#region: "lON" }, "")?
+            assert fixed.id == 322 && fixed.regions.is_empty()
+            let named = cli_test_region(Cli { r#region: "sfo", embed_derp_map: true }, "")?
+            let from_id = cli_test_region(Cli { r#region: "7", embed_derp_map: true }, "")?
+            assert from_id.id == 0 && from_id.regions.len() == 1
+            assert pack_regions(from_id.regions) == pack_regions(named.regions)
+            let r = from_id.regions[0]
+            assert r.RegionID == 7 && r.Nodes.len() == 2
+            assert r.Nodes[0].IPv6 == "" && r.Nodes[1].IPv6 == ""
+            assert r.Nodes[0].IPv4 == "192.0.2.9" && r.Nodes[0].DERPPort == 444
+            assert r.Nodes[0].HostName == "first.test" && r.Nodes[1].HostName == "second.test"
+            assert cli_select_region(Cli { r#region: "8", embed_derp_map: true }, "") is .Err(_)
+            http.ClientStubCtrl.on_get("/one", 200, r#"{"Regions":{"2":{"Nodes":[{"HostName":"one.test"}]}}}"#)
+            assert cli_test_region(Cli { fixed_region: true }, "https://map.test/one")?.id == 2
+            let best = cli_test_region(Cli { embed_derp_map: true }, "https://map.test/one")?
+            assert best.id == 0 && best.regions[0].RegionID == 2
+            for req in http.ClientStubCtrl.requests() {
+                assert req.headers.get("Tailcat-Mode") == .Some("server")
+            }
+        }
+    }
+}
+
+test "CLI regions retain the local relay TLS certificate when dropping IPv6" {
+    let local = Relay { HostName: "relay.fibrin.test", IPv6: "fibrin-test-leaf" }
+    let remote = Relay { HostName: "remote.test", IPv6: "2001:db8::1" }
+    let r = cli_embed_region(RelayRegion { Nodes: [local, remote] }, true)
+    assert r.Nodes[0].IPv6 == "fibrin-test-leaf"
+    assert r.Nodes[1].IPv6.is_empty()
+}
+
+test "CLI regions resolve retains IPv6, key material and bytes of embedded addresses" {
+    let secret: Vec<u8> = Vec.filled(16, 42u8)
+    let compact = make_address(disco_test_node(), disco_test_key(), secret, true, 7, [])
+    provide { std.sys.Host } {
+        provide { http.Client.Stub(.empty()) } {
+            http.ClientStubCtrl.on_get("/derpmap.json", 200, CLI_MAP_FIXTURE)
+            let .Some(full) = cli_resolve(compact, "") else { assert false
+                return }
+            let .Some(a) = read_address(full) else { assert false
+                return }
+            assert a.hybrid && a.r#region == 0 && a.psk == secret
+            assert make_address(a.node, a.disco, a.psk, a.hybrid, 7, []) == compact
+            let .Some(regs) = unpack_regions(a.regions) else { assert false
+                return }
+            assert regs.len() == 1 && regs[0].Nodes.len() == 2
+            assert regs[0].Nodes[0].IPv6 == "2001:db8::9"
+            assert regs[0].Nodes[1].HostName == "second.test"
+            assert cli_resolve(full, "none") == .Some(full)
+            assert cli_resolve(compact, "none") is .None
+            assert cli_resolve("broken", "") is .None
+            let sent = http.ClientStubCtrl.requests()
+            assert sent.len() == 1 && sent[0].headers.get("Tailcat-Mode") == .Some("client")
+        }
+    }
+}
+
+test "CLI regions printpub reads the selected client key and readme works offline" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Random.Fixed } {
+            std.sys.Env.Test.set("HOME", "/home/test")
+            let c = Cli { command: "genkey", key: "client-default", client: true }
+            assert cli_builtin(c) == .Some(0)
+            let public = std.sys.Stdio.Capture.stdout_text()?
+            assert public.starts_with("nodekey:") && public.len() == 73
+            assert cli_builtin(Cli { command: "printpub" }) == .Some(0)
+            assert std.sys.Stdio.Capture.stdout_text()? == "$public$public"
+            assert cli_builtin(Cli { command: "printpub", key: "missing" }) == .Some(1)
+        }
+        provide { std.sys.Stdio.Capture } {
+            assert cli_builtin(Cli { command: "readme" }) == .Some(0)
+            let text = std.sys.Stdio.Capture.stdout_text()?
+            assert text.starts_with("# Fibrin") && text == CLI_README
+        }
+    }
+}
+
+test "CLI regions list and failed genkey leave stored key material untouched" {
+    provide { std.sys.Host } {
+        provide { http.Client.Stub(.empty()), std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Random.Fixed } {
+            std.sys.Env.Test.set("HOME", "/home/test")
+            http.ClientStubCtrl.on_get("/derpmap.json", 200, CLI_MAP_FIXTURE)
+            let c = Cli { command: "genkey", key: "server", r#region: "sfo", embed_derp_map: true }
+            assert cli_genkey(c, "") == 0
+            let .Some(path) = cli_key_path(c.key) else { assert false
+                return }
+            let .Some(id) = cli_load_key(path, c) else { assert false
+                return }
+            defer std.crypto.Wipe.wipe_in_place(mut id.private_key)
+            defer id.psk.zeroize()
+            let address = std.text.trim(std.sys.Stdio.Capture.stdout_text()?)
+            let .Some(a) = read_address(address) else { assert false
+                return }
+            assert a.regions == pack_regions(id.regions) && a.psk == id.psk
+            assert a.r#region == 0 && id.region_id == 0 && id.regions[0].RegionID == 7
+            assert cli_genkey(c, "") == 1
+            assert http.ClientStubCtrl.requests().len() == 1
+            c.force = true
+            c.r#region = "99999"
+            assert cli_genkey(c, "") == 1
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("no DERP region 99999")
+            c.r#region = "list"
+            assert cli_genkey(c, "") == 0
+            c.key = ""
+            assert cli_genkey(c, "") == 0
+            let .Some(after) = cli_load_key(path, c) else { assert false
+                return }
+            defer std.crypto.Wipe.wipe_in_place(mut after.private_key)
+            defer after.psk.zeroize()
+            assert id.private_key == after.private_key && id.psk == after.psk
+            assert std.text.trim(std.sys.Stdio.Capture.stdout_text()?) == address
+        }
+    }
+}
+
+test "CLI regions keep server region options separate from client key selection" {
+    let .Some(c) = cli_args(["genkey", "--key=x", "--region", "San Francisco", "--embed-derp-map"]) else { assert false
+        return }
+    assert c.r#region == "San Francisco" && c.embed_derp_map
+    assert cli_args(["genkey", "--region=list"]) is .Some(_)
+    assert cli_args(["genkey", "--key=x", "--fixed-region", "--embed-derp-map"]) is .Some(_)
+    assert cli_args(["genkey", "--key=x", "--region=auto", "--embed-derp-map"]) is .None
+    assert cli_args(["genkey", "--key=x", "--region=relay.test", "--embed-derp-map"]) is .None
+    assert cli_args(["genkey", "--key=x", "--fixed-region", "--region=2"]) is .None
+    assert cli_args(["genkey", "--key=x", "--client", "--region=auto"]) is .None
+    assert cli_args(["genkey", "--key=x", "--client", "--embed-derp-map"]) is .None
+    assert cli_args(["genkey", "--key=x", "--client", "--fixed-region"]) is .None
+    assert cli_args(["resolve"]) is .None
+    assert cli_args(["resolve", "a", "b"]) is .None
+    let .Some(resolved) = cli_args(["resolve", "example.com"]) else { assert false
+        return }
+    assert resolved.command == "resolve" && resolved.address == "example.com"
+    let .Some(key) = cli_args(["--key=x", "printpub"]) else { assert false
+        return }
+    assert key.command == "printpub" && key.key == "x"
+    assert cli_args(["readme"]) is .Some(_)
+}

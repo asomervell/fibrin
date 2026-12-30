@@ -1,0 +1,141 @@
+namespace fibrin
+
+// RFC 4254 sections 4–6. One SSH connection per overlay TCP stream.
+struct SshCursor { data: Vec<u8>, pos: u64 = 0 }
+
+fn SshCursor.byte(mut c: SshCursor) -> u8 fails { Error } {
+    if c.pos >= c.data.len() { fail .Invalid }
+    c.pos += 1
+    c.data[c.pos - 1]
+}
+
+fn SshCursor.word(mut c: SshCursor) -> u32 fails { Error } {
+    if c.data.len() - c.pos < 4 { fail .Invalid }
+    c.pos += 4
+    std.bytes.load_u32_be(c.data, c.pos - 4)
+}
+
+fn SshCursor.block(mut c: SshCursor) -> Vec<u8> fails { Error } {
+    let size = c.word()?.to_u64()
+    if size > c.data.len() - c.pos { fail .Invalid }
+    c.pos += size
+    c.data.slice(c.pos - size, c.pos)
+}
+
+fn SshCursor.text(mut c: SshCursor) -> str fails { Error } {
+    let b = c.block()?
+    if b.contains(0) { fail .Invalid }
+    std.text.from_utf8(b) catch { _ => fail .Invalid }
+}
+
+fn SshCursor.end(c: SshCursor) fails { Error } {
+    if c.data.len() != c.pos { fail .Invalid }
+}
+
+fn ssh_string(mut out: Vec<u8>, data: [u8]) {
+    out.push_u32_be(data.len().to_u32())
+    out.push_bytes(data)
+}
+
+fn channel_msg(kind: u8, remote: u32) -> Vec<u8> {
+    let msg: Vec<u8> = [kind]
+    msg.push_u32_be(remote)
+    msg
+}
+
+fn ssh_named(kind: u8, name: str) -> Vec<u8> {
+    let msg: Vec<u8> = [kind]
+    ssh_string(mut msg, name)
+    msg
+}
+
+fn ssh_request(remote: u32, kind: str, reply: bool) -> Vec<u8> {
+    let msg = channel_msg(98, remote)
+    ssh_string(mut msg, kind)
+    msg.push(if reply { 1 } else { 0 })
+    msg
+}
+
+fn ssh_window(mut packet: Vec<u8>) {
+    packet.push_u32_be(0)
+    packet.push_u32_be(1048576)
+    packet.push_u32_be(32768)
+}
+
+struct ChannelState {
+    remote: u32 = 0
+    window: u64 = 0
+    max_packet: u64 = 0
+    credit: u64 = 1048576
+    rx: Vec<u8> = []
+    errors: Vec<u8> = []
+    tx: Vec<u8> = []
+    stderr: Vec<u8> = []
+    eof: bool = false
+    closed: bool = false
+    sent_eof: bool = false
+    sent_close: bool = false
+}
+
+fn ChannelState.configure(mut ch: ChannelState, mut c: SshCursor) fails { Error } {
+    ch.remote = c.word()?
+    ch.window = c.word()?.to_u64()
+    ch.max_packet = std.num.min(c.word()?.to_u64(), 32768)
+    if ch.max_packet == 0 { fail .Invalid }
+}
+
+fn ChannelState.receive(mut ch: ChannelState, msg: [u8]) -> bool fails { Error } {
+    let c = SshCursor { data: std.slice.to_vec(msg) }
+    let kind = c.byte()?
+    if kind < 93 || kind > 97 { return false }
+    if c.word()? != 0 || ch.closed { fail .Invalid }
+    if kind == 93 {
+        let n = c.word()?.to_u64()
+        c.end()?
+        if ch.window + n > 4294967295 { fail .Limit }
+        ch.window += n
+    } else if kind == 94 || kind == 95 {
+        if ch.eof { fail .Invalid }
+        if kind == 95 && c.word()? != 1 { fail .Invalid }
+        let data = c.block()?
+        c.end()?
+        if data.len() > ch.credit || data.len() > 32768 { fail .Limit }
+        ch.credit -= data.len()
+        if kind == 94 { ch.rx.push_bytes(data) } else { ch.errors.push_bytes(data) }
+    } else {
+        c.end()?
+        ch.eof = true
+        if kind == 97 { ch.closed = true }
+    }
+    true
+}
+
+fn ChannelState.next_data(mut ch: ChannelState) -> Option<Vec<u8>> {
+    let n = std.num.min(ch.max_packet, ch.window)
+    if n == 0 || ch.sent_eof || ch.closed { return .None }
+    let normal = !ch.tx.is_empty()
+    if !normal && ch.stderr.is_empty() { return .None }
+    let msg = channel_msg(if normal { 94 } else { 95 }, ch.remote)
+    if normal {
+        n = std.num.min(n, ch.tx.len())
+        ssh_string(mut msg, ch.tx[0..n])
+        ch.tx = ch.tx.slice(n, ch.tx.len())
+    } else {
+        msg.push_u32_be(1)
+        n = std.num.min(n, ch.stderr.len())
+        ssh_string(mut msg, ch.stderr[0..n])
+        ch.stderr = ch.stderr.slice(n, ch.stderr.len())
+    }
+    ch.window -= n
+    .Some(msg)
+}
+
+fn ChannelState.adjust(mut ch: ChannelState) -> Option<Vec<u8>> {
+    let used = ch.rx.len() + ch.errors.len() + ch.credit
+    if used > 786432 || ch.eof { return .None }
+    let n = 1048576 - used
+    ch.credit += n
+    let msg = channel_msg(93, ch.remote)
+    msg.push_u32_be(n.to_u32())
+    .Some(msg)
+}

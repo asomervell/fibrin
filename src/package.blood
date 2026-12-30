@@ -1,5 +1,6 @@
 Package {
     name: "fibrin"
+    ffi: Ffi { symbols: [] }
     version: "0.2.0"
     entry: "fibrin.main"
     deps: [

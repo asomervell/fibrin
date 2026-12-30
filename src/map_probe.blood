@@ -84,9 +84,58 @@ priv fn map_race(values: [RelayRegion]) -> Option<u64>
 }
 
 priv fn map_pick(values: [RelayRegion]) -> u64
-        needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random } {
+        needs { http.Client, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random } {
     if values.len() <= 1 { return 0 }
     if (try map_race(values)) is .Ok(.Some(index)) { return index }
     let .Ok(draw) = try std.sys.Random.bytes(8) else { return 0 }
-    std.bytes.load_u64_be(draw, 0) % values.len()
+    let start = std.bytes.load_u64_be(draw, 0) % values.len()
+    map_https(values, start) ?? start
+}
+
+// When UDP is unavailable, time authenticated DERP latency requests before
+// choosing a random region. Bound both total time and the number of probes.
+priv fn map_https(values: [RelayRegion], start: u64) -> Option<u64>
+        needs { http.Client, std.sys.Clock } {
+    let deadline = clock_ms() + 3000
+    let best: Option<u64> = .None
+    let fastest = std.u64.MAX
+    for i in 0..std.num.min(values.len(), 12u64) {
+        let index = (start + i) % values.len()
+        if values[index].Nodes.is_empty() { continue }
+        let node = values[index].Nodes[0]
+        if node.InsecureForTests || node.HostName == "relay.fibrin.test" ||
+           !dns_error(node.HostName).is_empty() || !node.IPv4.is_empty() && http.is_private(node.IPv4) { continue }
+        let now = clock_ms()
+        if now >= deadline { break }
+        let host = node.HostName.clone()
+        if node.DERPPort > 0 { host.push(":${node.DERPPort}") }
+        let req = http.ClientRequest.get("https://$host/derp/latency-check")
+            .with_timeout(http.ClientTimeout { total_ms: std.num.min(deadline - now, 750u64) })
+            .with_max_response_bytes(1024)
+        let before = std.sys.Clock.now()
+        let .Ok(res) = try http.Client.execute(req) else { continue }
+        let duration = std.sys.Clock.now() - before
+        if (res.status == 200 || res.status == 204) && duration < fastest {
+            fastest = duration
+            best = .Some(index)
+        }
+    }
+    best
+}
+
+test "map HTTPS fallback ignores failed responses and private endpoints" {
+    provide { std.sys.Host } {
+        provide { http.Client.Stub(.empty()) } {
+            http.ClientStubCtrl.on_get("/derp/latency-check", 200, "")
+            let private_node = RelayRegion { Nodes: [Relay { HostName: "local.test", IPv4: "127.0.0.1" }] }
+            let public_node = RelayRegion { Nodes: [Relay { HostName: "example.org" }] }
+            assert map_https([private_node.clone()], 0).is_none()
+            assert map_https([private_node, public_node], 0) == .Some(1)
+            assert http.ClientStubCtrl.requests().len() == 1
+        }
+        provide { http.Client.Stub(.empty()) } {
+            http.ClientStubCtrl.on_get("/derp/latency-check", 503, "")
+            assert map_https([RelayRegion { Nodes: [Relay { HostName: "example.org" }] }], 0).is_none()
+        }
+    }
 }

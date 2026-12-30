@@ -1,0 +1,261 @@
+namespace fibrin
+
+// RFC 4252 authentication and RFC 4254 session channel over an authenticated
+// hybrid tunnel. The server node key in the invitation pins the endpoint.
+struct SshIo {
+    net: Network
+    id: u64
+    wire: SshTransport
+    ch: ChannelState = ChannelState {}
+    packets: Vec<Vec<u8>> = []
+    status: Option<u32> = .None
+    active: bool = false
+    terminal: Option<std.sys.Winsize> = .None
+    timeout: u64
+}
+
+fn SshIo.close(move io: SshIo) needs { std.sys.Net } {
+    let SshIo { net, wire, .. } = move io
+    wire.wipe()
+    net.close()
+}
+
+fn SshTransport.flush_to(mut t: SshTransport, mut s: Streams, id: u64) fails { Error } {
+    if !s.writable(id) { return }
+    let data = t.outgoing()
+    if !data.is_empty() && !s.send(id, data) { fail .Limit }
+}
+
+fn SshTransport.global(mut t: SshTransport, msg: [u8]) -> bool needs { std.sys.Random } fails { Error } {
+    if msg[0] != 80 { return false }
+    let c = SshCursor { data: std.slice.to_vec(msg), pos: 1 }
+    let _ = c.block()?
+    if c.byte()? != 0 { t.send([82u8])? }
+    true
+}
+
+fn SshTransport.drain_channel(mut t: SshTransport, mut ch: ChannelState) needs { std.sys.Random } fails { Error } {
+    if ch.closed || ch.sent_close { return }
+    if ch.adjust() is .Some(msg) { t.send(msg)? }
+    for i in 0..8 {
+        let .Some(data) = ch.next_data() else { break }
+        t.send(data)?
+    }
+}
+
+priv fn SshIo.dispatch(mut io: SshIo, msg: Vec<u8>) needs { std.sys.Random } fails { Error } {
+    if msg[0] == 7 || msg[0] == 53 || io.wire.global(msg)? { return }
+    if io.active {
+        if io.ch.receive(msg)? { return }
+        if msg[0] == 98 {
+            let c = SshCursor { data: msg.clone(), pos: 1 }
+            if c.word()? != 0 { fail .Invalid }
+            let request = c.text()?
+            let respond = c.byte()? != 0
+            if request == "exit-status" {
+                io.status = .Some(c.word()?)
+                c.end()?
+            }
+            if respond { io.wire.send(channel_msg(if request == "exit-status" { 99 } else { 100 }, io.ch.remote))? }
+            return
+        }
+    }
+    if io.packets.len() >= 16 { fail .Limit }
+    io.packets.push(msg.clone())
+}
+
+priv fn SshIo.tick(mut io: SshIo) needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { Error } {
+    if io.active && io.net.streams.writable(io.id) { io.wire.drain_channel(mut io.ch)? }
+    io.wire.flush_to(mut io.net.streams, io.id)?
+    let _ = io.net.turn()?
+    if io.net.streams.failed(io.id) { fail .Closed }
+    if io.net.streams.read(io.id) is .Some(data) {
+        for msg in io.wire.feed(data)? { io.dispatch(msg)? }
+    } else if io.net.streams.eof(io.id) && !io.ch.closed { fail .Closed }
+    else { std.sys.Clock.sleep(std.time.millis(1)) }
+}
+
+priv fn SshIo.reply(mut io: SshIo, expected: u8) -> SshCursor
+        needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { Error } {
+    let deadline = clock_ms() + io.timeout
+    while io.packets.is_empty() {
+        if clock_ms() >= deadline { fail .Timeout }
+        io.tick()?
+    }
+    let packet = io.packets.remove(0) catch { _ => fail .Invalid }
+    if packet[0] != expected { fail .Denied }
+    SshCursor { data: packet, pos: 1 }
+}
+
+fn SshIo.login(mut io: SshIo, user: str, identity: str)
+        needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { Error } {
+    let deadline = clock_ms() + io.timeout
+    while !io.wire.ready() {
+        if clock_ms() >= deadline { fail .Timeout }
+        io.tick()?
+    }
+    io.wire.send(ssh_named(5, "ssh-userauth"))?
+    let accepted = io.reply(6)?
+    if accepted.text()? != "ssh-userauth" { fail .Invalid }
+    accepted.end()?
+    let msg = ssh_named(50, user)
+    ssh_string(mut msg, "ssh-connection")
+    ssh_string(mut msg, "none")
+    let result = try io.try_signature(msg)
+    if result is .Ok(_) { return }
+    if result is .Err(e) && (identity.is_empty() || e != .Denied) { fail e }
+    let key = ssh_identity(identity)?
+    defer key.wipe()
+    let request = key.request(io.wire.session_id(), user)
+    if request.is_empty() { fail .Invalid }
+    io.try_signature(request)?
+}
+
+fn SshIo.try_signature(mut io: SshIo, request: Vec<u8>)
+        needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { Error } {
+    io.wire.send(request)?
+    let deadline = clock_ms() + io.timeout
+    while io.packets.is_empty() {
+        if clock_ms() >= deadline { fail .Timeout }
+        io.tick()?
+    }
+    let msg = io.packets.remove(0) catch { _ => fail .Invalid }
+    if msg[0] == 51 {
+        let c = SshCursor { data: msg.clone(), pos: 1 }
+        let methods = std.text.split(c.text()?, ",")
+        if c.byte()? != 0 || !methods.contains("publickey") { fail .Unavailable }
+        c.end()?
+        fail .Denied
+    }
+    if msg.len() != 1 || msg[0] != 52 { fail .Invalid }
+}
+
+priv fn SshIo.request(mut io: SshIo, msg: Vec<u8>)
+        needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { Error } {
+    io.wire.send(msg)?
+    let ok = io.reply(99)?
+    if ok.word()? != 0 { fail .Invalid }
+    ok.end()?
+}
+
+fn SshIo.session(mut io: SshIo, subsystem: bool, command: str)
+        needs { std.sys.Tty, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Random } fails { Error } {
+    let open = ssh_named(90, "session")
+    ssh_window(mut open)
+    io.wire.send(open)?
+    let answer = io.reply(91)?
+    if answer.word()? != 0 { fail .Invalid }
+    io.ch.configure(mut answer)?
+    io.active = true
+    if !subsystem && command.is_empty() && ssh_has_tty() {
+        let pty = ssh_request(io.ch.remote, "pty-req", true)
+        let stdin = std.os.from_raw(0)
+        defer { let _ = std.os.into_raw(move stdin) }
+        let size = ssh_tty_size(stdin)?
+        io.terminal = .Some(size)
+        ssh_string(mut pty, ssh_tty_name())
+        ssh_tty_dimensions(mut pty, size)
+        ssh_string(mut pty, [0u8])
+        io.request(pty)?
+    }
+    let name = if subsystem { "subsystem" } else if command.is_empty() { "shell" } else { "exec" }
+    let req = ssh_request(io.ch.remote, name, true)
+    if subsystem { ssh_string(mut req, "sftp") }
+    else if !command.is_empty() { ssh_string(mut req, command) }
+    io.request(req)?
+}
+
+fn SshIo.write(mut io: SshIo, data: [u8]) needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { Error } {
+    if data.len() > 4194304 { fail .Limit }
+    let deadline = clock_ms() + 30000
+    io.ch.tx.push_bytes(data)
+    while !io.ch.tx.is_empty() {
+        if io.ch.closed { fail .Closed }
+        if clock_ms() >= deadline { fail .Timeout }
+        io.tick()?
+    }
+}
+
+fn SshIo.read_exact(mut io: SshIo, n: u64) -> Vec<u8> needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { Error } {
+    if n > 4194304 { fail .Limit }
+    let deadline = clock_ms() + 30000
+    let out: Vec<u8> = []
+    while out.len() < n {
+        if io.ch.rx.is_empty() {
+            if io.ch.eof { fail .Closed }
+            if clock_ms() >= deadline { fail .Timeout }
+            io.tick()?
+            continue
+        }
+        let take = std.num.min(n - out.len(), io.ch.rx.len())
+        out.push_bytes(io.ch.rx[0..take])
+        io.ch.rx = io.ch.rx.slice(take, io.ch.rx.len())
+    }
+    out
+}
+
+fn SshIo.finish(mut io: SshIo) needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { Error } {
+    if !io.ch.sent_eof && !io.ch.closed { io.wire.send(channel_msg(96, io.ch.remote))? }
+    io.wire.send(channel_msg(97, io.ch.remote))?
+    io.wire.flush_to(mut io.net.streams, io.id)?
+    io.net.streams.finish(io.id)
+    let deadline = clock_ms() + 2000
+    while !io.net.streams.closed(io.id) && clock_ms() < deadline {
+        let _ = io.net.turn()?
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+}
+
+fn SshIo.interactive(mut io: SshIo) -> u8
+        needs { std.sys.Tty, std.sys.Poll, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Random } fails { Error } {
+    let stdin = std.os.from_raw(0)
+    defer { let _ = std.os.into_raw(move stdin) }
+    if io.terminal.is_none() { return io.pump(stdin)? }
+    let saved = std.sys.Tty.raw_mode(stdin) catch { _ => fail .Unavailable }
+    let result = try io.pump(stdin)
+    std.sys.Tty.restore(stdin, saved) catch { _ => fail .Unavailable }
+    match result {
+        .Ok(code) => code,
+        .Err(e) => fail e,
+    }
+}
+
+priv fn SshIo.pump(mut io: SshIo, stdin: std.os.Fd) -> u8
+        needs { std.sys.Tty, std.sys.Poll, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Random } fails { Error } {
+    let next_resize = clock_ms()
+    let poll = std.sys.Poll.open() catch { _ => fail .Network }
+    defer map_close(mut poll)
+    let watch = (try std.sys.Poll.register(mut poll, 0, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))) is .Ok(_)
+    let events: Vec<std.sys.PollEvent> = []
+    let input = std.bytes.Bytes.with_capacity(32768)
+    while true {
+        io.tick()?
+        if !io.ch.rx.is_empty() {
+            std.sys.Stdio.write_out(io.ch.rx) catch { _ => fail .Closed }
+            io.ch.rx.clear()
+        }
+        if !io.ch.errors.is_empty() {
+            std.sys.Stdio.write_err_bytes(io.ch.errors) catch { _ => fail .Closed }
+            io.ch.errors.clear()
+        }
+        if io.ch.closed { break }
+        if io.terminal is .Some(before) && clock_ms() >= next_resize {
+            next_resize = clock_ms() + 100
+            let size = ssh_tty_size(stdin)?
+            if ssh_tty_change(io.ch.remote, before, size) is .Some(change) {
+                io.wire.send(change)?
+                io.terminal = .Some(size)
+            }
+        }
+        if io.ch.sent_eof || !io.ch.tx.is_empty() || io.ch.window == 0 { continue }
+        events.clear()
+        if watch && (std.sys.Poll.wait(mut poll, mut events, .Some(0)) ?? 0) == 0 { continue }
+        input.clear()
+        let n = std.sys.Stdio.read_in_max(mut input, 32768) catch { _ => fail .Closed }
+        if n == 0 {
+            io.wire.send(channel_msg(96, io.ch.remote))?
+            io.ch.sent_eof = true
+        } else { io.ch.tx.push_bytes(input.view_of()) }
+    }
+    std.num.min(255u32, io.status ?? 255).to_u8()
+}

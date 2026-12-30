@@ -1,0 +1,106 @@
+namespace fibrin
+
+// RFC 4254 §8 as used by Tailcat's tailcat_ssh_unix.go. Offsets and masks
+// refer to Darwin sys/termios.h or Linux asm-generic/termbits.h on LP64.
+// Apply only the listed flags and preserve the kernel's other tty defaults.
+priv fn proc_control(mut t: std.os.SockValue, op: u8, value: u32, linux: bool) {
+    let index = (op - 1).to_u64()
+    // VINTR through VDISCARD, 255 marks an unsupported control character.
+    let darwin_cc = [8u8, 9, 3, 5, 0, 1, 2, 12, 13, 10, 11, 6, 4, 14, 255, 255, 18, 15]
+    let linux_cc = [0u8, 1, 2, 3, 4, 11, 16, 8, 9, 10, 255, 12, 14, 15, 255, 7, 255, 13]
+    let slot = if linux { linux_cc[index] } else { darwin_cc[index] }
+    if slot == 255 { return }
+    let base: u64 = if linux { 17 } else { 32 }
+    t.bytes[base + slot.to_u64()] = if linux && value == 255 { 0 } else { (value & 255).to_u8() }
+}
+
+priv fn proc_mask(op: u8, linux: bool) -> (u64, u32) {
+    let stride: u64 = if linux { 4 } else { 8 }
+    if op >= 30 && op <= 42 {
+        // IGNPAR through IUTF8
+        let masks = [4u32, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384]
+        if !linux && op == 37 { return (0, 0) }
+        if !linux && op == 38 { return (0, 512) }
+        if !linux && op == 40 { return (0, 1024) }
+        return (0, masks[(op - 30).to_u64()])
+    }
+    if op >= 50 && op <= 62 {
+        // ISIG through PENDIN
+        let l = [1u32, 2, 4, 8, 16, 32, 64, 128, 256, 32768, 512, 2048, 16384]
+        let d = [128u32, 256, 0, 8, 2, 4, 16, 0x80000000, 0x400000, 1024, 64, 1, 0x20000000]
+        let i = (op - 50).to_u64()
+        return (3 * stride, if linux { l[i] } else { d[i] })
+    }
+    if op >= 70 && op <= 75 {
+        // OPOST through ONLRET
+        let l = [1u32, 2, 4, 8, 16, 32]
+        let d = [1u32, 0, 2, 16, 32, 64]
+        let i = (op - 70).to_u64()
+        return (stride, if linux { l[i] } else { d[i] })
+    }
+    if op == 92 { return (2 * stride, if linux { 256 } else { 4096 }) }
+    if op == 93 { return (2 * stride, if linux { 512 } else { 8192 }) }
+    (0, 0)
+}
+
+priv fn proc_speed(mut t: std.os.SockValue, input: bool, value: u32, linux: bool) {
+    if value == 0 { return }
+    if !linux {
+        t.put_u32_le(if input { 56 } else { 64 }, value)
+        return
+    }
+    // Linux encodes standard baud rates in CBAUD and CIBAUD.
+    let speeds = [0u32, 50, 75, 110, 134, 150, 200, 300, 600, 1200, 1800, 2400, 4800, 9600,
+                  19200, 38400, 57600, 115200, 230400, 460800, 500000, 576000, 921600,
+                  1000000, 1152000, 1500000, 2000000, 2500000, 3000000, 3500000, 4000000]
+    for i in 1..31 {
+        if speeds[i] != value { continue }
+        let code = if i <= 15 { i.to_u32() } else { 0x1001 + i.to_u32() - 16 }
+        let shift: u32 = if input { 16 } else { 0 }
+        t.put_u32_le(8, (t.load_u32_le(8) & ~(0x100fu32 << shift)) | (code << shift))
+        return
+    }
+}
+
+fn proc_parse_modes(mut t: std.os.SockValue, modes: [u8], linux: bool) -> u8 fails { Error } {
+    if modes.len() > 4096 { fail .Limit }
+    let c = SshCursor { data: std.slice.to_vec(modes) }
+    let eof: u8 = 4
+    while c.pos < modes.len() {
+        let op = c.byte()?
+        if op == 0 || op >= 160 { return eof }
+        let value = c.word()?
+        if op <= 18 {
+            proc_control(mut t, op, value, linux)
+            if op == 5 { eof = (value & 255).to_u8() }
+        } else if op == 128 || op == 129 {
+            proc_speed(mut t, op == 128, value, linux)
+        } else if op == 90 || op == 91 {
+            if value == 0 { continue }
+            let offset: u64 = if linux { 8 } else { 16 }
+            let mask: u32 = if linux { 0x30 } else { 0x300 }
+            let size = if op == 91 { mask } else { mask & (mask << 1) }
+            t.put_u32_le(offset, (t.load_u32_le(offset) & ~mask) | size)
+        } else {
+            let (at, mask) = proc_mask(op, linux)
+            if mask == 0 { continue }
+            let bits = t.load_u32_le(at)
+            t.put_u32_le(at, if value == 0 { bits & ~mask } else { bits | mask })
+        }
+    }
+    if !modes.is_empty() { fail .Invalid }
+    eof
+}
+
+fn proc_apply_modes(fd: std.os.Fd, modes: [u8]) -> u8 needs { std.os.Libc } fails { Error } {
+    if modes.is_empty() || modes[0] == 0 { return 4 }
+    let linux = std.os.linux()
+    let read: u64 = if linux { 0x5401 } else { 0x40487413 }
+    let write: u64 = if linux { 0x5402 } else { 0x80487414 }
+    let t = std.os.SockValue { bytes: [0u8; 128] }
+    let raw = fd.borrow().raw_fd()
+    let _ = std.os.Libc.ioctl(raw, read, mut t) catch { _ => fail .Unavailable }
+    let eof = proc_parse_modes(mut t, modes, linux)?
+    let _ = std.os.Libc.ioctl(raw, write, mut t) catch { _ => fail .Unavailable }
+    eof
+}

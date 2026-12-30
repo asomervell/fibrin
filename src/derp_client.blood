@@ -3,7 +3,12 @@
 // DERP v2 authenticated login and packet forwarding, tailscale.com/derp.
 namespace fibrin
 
-pub struct DerpClient { priv wire: DerpWire }
+pub struct DerpClient {
+    priv wire: DerpWire
+    priv endpoint: std.sys.SocketAddr
+    priv host: str
+    priv config: tls.Client
+}
 @derive(Copy)
 priv struct DerpLogin { step: u8 = 0, peer: [u8; 32] = [0; 32] }
 
@@ -39,8 +44,9 @@ priv fn derp_begin(ip: std.sys.SocketAddr, host: str, insecure_test: bool) -> De
         std.sys.Net.close_quiet(move fd)
         fail .Io
     }
-    let hs = tls.TlsHandshake.client(move cfg, seed, std.sys.Clock.wall())
-    DerpClient { wire: derp_socket(move fd, .Client(hs)) }
+    let config = tls.Client.from_config(move cfg)
+    let hs = config.handshake(seed, std.sys.Clock.wall())
+    DerpClient { wire: derp_socket(move fd, .Client(hs)), config, endpoint: ip, host: host.clone() }
 }
 
 priv fn derp_login(mut w: DerpWire, mut l: DerpLogin, host: str, key: [u8; 32]) -> bool
@@ -85,8 +91,9 @@ pub fn derp_connect(ip: std.sys.SocketAddr, host: str, insecure_test: bool, key:
 }
 
 pub fn DerpClient.close(move c: DerpClient) needs { std.sys.Net } {
-    let DerpClient { wire } = move c
+    let DerpClient { wire, config, .. } = move c
     wire.close()
+    config.close()
 }
 
 pub fn DerpClient.send(mut c: DerpClient, dst: [u8], packet: [u8]) needs { std.sys.Net } fails { DerpError } {

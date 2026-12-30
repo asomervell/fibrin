@@ -1,0 +1,147 @@
+namespace fibrin
+
+// File operations use one bounded buffer and 64-bit offsets. An interrupted
+// download must not truncate an existing destination or publish partial data.
+fn sc_local_stat(path: str) -> Option<ScAttrs> needs { std.sys.Fs } fails { Error } {
+    let s = std.sys.Fs.stat(path) catch { e => {
+        if e.kind is .NotFound { return .None }
+        fail .Denied
+    } }
+    let kind: u32 = match s.kind {
+        .File => 32768,
+        .Dir => 16384,
+        _ => fail .Denied,
+    }
+    let mtime = std.num.clamp(s.modified.ns / 1000000000, 0i64, 4294967295i64)
+    .Some(ScAttrs { flags: 13, size: s.len, mode: kind | (s.mode.to_u32() & 511), mtime: mtime.to_u32() })
+}
+
+fn sc_preserve_local(fd: std.os.Fd, attrs: ScAttrs) needs { std.sys.Fs } fails { Error } {
+    if attrs.flags & 8 != 0 {
+        let stamp = std.time.Timestamp { ns: attrs.mtime.to_i64() * 1000000000 }
+        std.sys.Fs.set_times_fd(fd, .Omit, .At { value: stamp }) catch { _ => fail .Denied }
+    }
+    if attrs.flags & 4 != 0 {
+        std.sys.set_file_mode(fd, attrs.mode & 511) catch { _ => fail .Denied }
+    }
+}
+
+fn ScClient.preserve(mut c: ScClient, mut io: SshIo, path: str, attrs: ScAttrs)
+        needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { Error } {
+    let body = sc_string(path)
+    body.push_u32_be(attrs.flags & 12)
+    if attrs.flags & 4 != 0 { body.push_u32_be(attrs.mode & 511) }
+    if attrs.flags & 8 != 0 {
+        body.push_u32_be(attrs.mtime)
+        body.push_u32_be(attrs.mtime)
+    }
+    c.call(mut io, 9, body)?.expect(101)?
+}
+
+priv fn sc_open(mut c: ScClient, mut io: SshIo, path: str, flags: u32, mode: u32) -> Vec<u8>
+        needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { Error } {
+    let body = sc_string(path)
+    body.push_u32_be(flags)
+    if flags == 1 { body.push_u32_be(0) }
+    else {
+        body.push_u32_be(4)
+        body.push_u32_be(mode & 511)
+    }
+    c.handle(mut io, 3, body)?
+}
+
+priv fn sc_put(mut c: ScClient, mut io: SshIo, dst: [u8], at: u64, data: [u8])
+        needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { Error } {
+    let body = sc_string(dst)
+    body.push_u64_be(at)
+    body.push_u32_be(data.len().to_u32())
+    body.push_bytes(data)
+    c.call(mut io, 6, body)?.expect(101)?
+}
+
+priv fn sc_get(mut c: ScClient, mut io: SshIo, src: [u8], at: u64, size: u64) -> Vec<u8>
+        needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { Error } {
+    let body = sc_string(src)
+    body.push_u64_be(at)
+    let n = std.num.min(32768, size-at)
+    body.push_u32_be(n.to_u32())
+    let p = c.call(mut io, 5, body)?
+    p.expect(103)?
+    let data = p.take()?
+    if data.is_empty() || data.len() > n || p.pos != p.data.len() { fail .Invalid }
+    data
+}
+
+fn sc_upload(mut c: ScClient, mut io: SshIo, source: str, to: str, attrs: ScAttrs)
+        needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Error } {
+    let fd = std.sys.Fs.open(source, .ReadNonBlockNoFollow) catch { _ => fail .Denied }
+    defer std.sys.Fs.close_quiet(move fd)
+    let stat = std.sys.Fs.stat_fd(fd) catch { _ => fail .Denied }
+    if !(stat.kind is .File) || stat.len != attrs.size { fail .Invalid }
+    let dst = sc_open(mut c, mut io, to, 26, attrs.mode)?
+    let at: u64 = 0
+    let chunk = std.bytes.Bytes.with_capacity(32768)
+    while at < attrs.size {
+        chunk.clear()
+        let n = std.num.min(32768, attrs.size-at)
+        let got = std.sys.Fs.read_at(fd, at, n, mut chunk) catch { _ => fail .Closed }
+        if got != n { fail .Closed }
+        sc_put(mut c, mut io, dst, at, chunk.view_of())?
+        at += n
+        c.progress(source, at, attrs.size, false)
+    }
+    c.close(mut io, dst)?
+}
+
+fn sc_remote_copy(mut c: ScClient, mut io: SshIo, source: str, to: str, attrs: ScAttrs)
+        needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Error } {
+    // Exclusive creation protects aliases of the source from truncation.
+    let src = sc_open(mut c, mut io, source, 1, 0)?
+    let dst = sc_open(mut c, mut io, to, 42, attrs.mode)?
+    let at: u64 = 0
+    while at < attrs.size {
+        let chunk = sc_get(mut c, mut io, src, at, attrs.size)?
+        sc_put(mut c, mut io, dst, at, chunk)?
+        at += chunk.len()
+        c.progress(source, at, attrs.size, false)
+    }
+    c.close(mut io, src)?
+    c.close(mut io, dst)?
+}
+
+priv fn sc_download_data(mut c: ScClient, mut io: SshIo, source: str, fd: std.os.Fd, attrs: ScAttrs)
+        needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Error } {
+    let src = sc_open(mut c, mut io, source, 1, 0)?
+    let at: u64 = 0
+    while at < attrs.size {
+        let chunk = sc_get(mut c, mut io, src, at, attrs.size)?
+        std.sys.Fs.write_all(fd, chunk) catch { _ => fail .Closed }
+        at += chunk.len()
+        c.progress(source, at, attrs.size, false)
+    }
+    c.close(mut io, src)?
+}
+
+fn sc_download(mut c: ScClient, mut io: SshIo, source: str, to: str, attrs: ScAttrs, preserve: bool)
+        needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Error } {
+    let old = sc_local_stat(to)?
+    let mode = attrs.mode & 511
+    if old is .Some(exists) {
+        if exists.mode & 61440 != 32768 { fail .Denied }
+        mode = exists.mode & 511
+    }
+    let staged = std.sys.AtomicFile.create(to, mode) catch { _ => fail .Denied }
+    let (tmp, fd) = staged.into_parts()
+    errdefer { let _ = try std.sys.Fs.remove_os(tmp) }
+    let result = try sc_download_data(mut c, mut io, source, fd, attrs)
+    if result is .Err(e) {
+        std.sys.Fs.close_quiet(move fd)
+        fail e
+    }
+    if preserve && (try sc_preserve_local(fd, attrs)) is .Err(err) {
+        std.sys.Fs.close_quiet(move fd)
+        fail err
+    }
+    std.sys.Fs.close(move fd) catch { _ => fail .Closed }
+    std.sys.Fs.rename_os(tmp, std.path.OsPath.from_str(to)) catch { _ => fail .Denied }
+}

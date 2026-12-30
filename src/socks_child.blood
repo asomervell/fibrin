@@ -1,0 +1,94 @@
+namespace fibrin
+
+// Tailcat 755f7077 runSOCKS. Execute argv as supplied, preserving stdio and
+// the parent environment except for the proxy assigned to this command.
+priv fn socks_spawn(argv: Vec<str>, url: str) -> i32
+        needs { std.sys.Process, std.sys.ProcSys } fails { Error } {
+    if !std.sys.allows_native_spawn() { fail .Denied }
+    if argv.is_empty() || argv[0].is_empty() { fail .Invalid }
+    for arg in argv { if arg.contains("\0") { fail .Invalid } }
+    let env = std.sys.inherited_env()
+    env.retain { pair => !pair.starts_with("all_proxy=") }
+    env.push("all_proxy=$url")
+    let actions = std.sys.SpawnActions { words: [0; 12] }
+    if std.sys.ProcSys.actions_init(mut actions) != 0 { fail .Unavailable }
+    defer { let _ = std.sys.ProcSys.actions_destroy(mut actions) }
+    let attrs = std.sys.SpawnAttrs { words: [0; 48] }
+    if std.sys.ProcSys.attrs_init(mut attrs) != 0 { fail .Unavailable }
+    defer { let _ = std.sys.ProcSys.attrs_destroy(mut attrs) }
+    let held = std.sys.WatchedSpawn.hold()
+    defer std.sys.WatchedSpawn.release(move held)
+    let mask = std.sys.SigSet { words: [0; 16] }
+    let defaults = std.sys.SigSet { words: [0; 16] }
+    defaults.words[0] = held.sigdef | (1u64 << (std.sys.SIGPIPE - 1).to_u64())
+    let flags = std.sys.SPAWN_SETSIGDEF | std.sys.SPAWN_SETSIGMASK
+    if std.os.target() == .MacOs {
+        // POSIX_SPAWN_CLOEXEC_DEFAULT. Keep only the three standard streams.
+        flags |= 0x4000
+        for fd in [0i32, 1, 2] {
+            if std.sys.ProcSys.actions_dup(mut actions, fd, fd) != 0 { fail .Unavailable }
+        }
+    }
+    if std.sys.ProcSys.attrs_flags(mut attrs, flags) != 0 ||
+       std.sys.ProcSys.attrs_sigdefault(mut attrs, mut defaults) != 0 ||
+       std.sys.ProcSys.attrs_sigmask(mut attrs, mut mask) != 0 { fail .Unavailable }
+    let pid = std.sys.SpawnPid { value: 0 }
+    let rc = std.sys.ProcSys.spawn_attrs(mut pid, argv[0], .Some(actions), .Some(attrs), argv, env) catch { _ => fail .Unavailable }
+    if rc != 0 || pid.value <= 0 { fail .Unavailable }
+    pid.value
+}
+
+priv fn socks_abort_child(pid: i32) needs { std.sys.ProcSys } {
+    let _ = std.sys.ProcSys.kill(pid, std.sys.SIGKILL)
+    let status = std.sys.SpawnStatus { value: 0 }
+    while true {
+        match try std.sys.ProcSys.wait(pid, mut status, 0) {
+            .Ok(_) => return,
+            .Err(e) => if e.code != std.os.EINTR { return },
+        }
+    }
+}
+
+fn run_socks(c: Cli, cfg: Config) -> u8
+        needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns,
+                std.sys.Stdio, std.sys.Process, std.sys.ProcSys } fails { Error } {
+    let s = socks_start(c.bind, c.port) catch { _ => fail .Network }
+    defer s.close()
+    if !cfg.address.is_empty() {
+        let deadline = clock_ms() + c.timeout_ms
+        while true {
+            s.drive(cfg)?
+            if s.pool.routes[0].failed { fail .Network }
+            if s.pool.routes[0].ready { break }
+            if clock_ms() >= deadline { fail .Timeout }
+            std.sys.Clock.sleep(std.time.millis(1))
+        }
+    }
+    let url = "socks5h://${s.bound.text()}"
+    if c.argv.is_empty() {
+        std.sys.Stdio.write_out("$url\n") catch { _ => fail .Network }
+        while true {
+            s.drive(cfg)?
+            std.sys.Clock.sleep(std.time.millis(1))
+        }
+    }
+    let pid = socks_spawn(c.argv, url)?
+    let status = std.sys.SpawnStatus { value: 0 }
+    while true {
+        let result = std.sys.ProcSys.wait(pid, mut status, std.sys.WNOHANG) catch { std.os.Errno { code } => {
+            if code == std.os.EINTR { continue }
+            fail .Closed
+        } }
+        if result == pid {
+            let signal = status.value & 127
+            if signal != 0 { return (128 + signal).to_u8() }
+            return ((status.value >> 8) & 255).to_u8()
+        }
+        s.drive(cfg) catch { e => {
+            socks_abort_child(pid)
+            fail e
+        } }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    1
+}

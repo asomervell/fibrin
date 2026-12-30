@@ -1,0 +1,51 @@
+namespace fibrin
+
+test "exit addresses use the Tailcat NAT64 prefix and preserve IPv6" {
+    let v4 = std.sys.SocketAddr.localhost(443)
+    let mapped = exit_ip(v4)
+    assert std.slice.eq(mapped, [0u8,100,255,155,0,0,0,0,0,0,0,0,127,0,0,1])
+    assert exit_addr(mapped, 443) == .Some(v4)
+    let v6 = std.sys.SocketAddr.localhost_v6(53)
+    assert exit_addr(exit_ip(v6), 53) == .Some(v6)
+    assert exit_addr([], 80) is .None
+    assert exit_addr(mapped, 0) is .None
+}
+
+test "exit destination cannot use an ordinary listener, and replies match the original IP tuple" {
+    provide { std.sys.Random.Fixed } {
+        let a = [2u8; 32]
+        let b = [3u8; 32]
+        let c = Streams.new(a)
+        let s = Streams.new(b)
+        let dst = std.sys.SocketAddr.localhost(8001)
+        let id = c.dial_to(b, .Udp, dst, 1) ?? fail ProxyError.Invalid
+        assert c.send(id, "hello")
+        let msg = c.outgoing()
+        assert msg.len() == 1
+        let p = ip_parse(msg[0].data) ?? fail ProxyError.Invalid
+        assert p.dst == exit_ip(dst)
+        assert s.receive(a, p, true, 2) is .None
+        s.enable_exit()
+        assert s.receive(b, p, true, 3) is .None
+        let h = s.receive(a, p, true, 4) ?? fail ProxyError.Invalid
+        assert s.destination(h) == .Some(dst)
+        assert s.read(h) == .Some(std.bytes.of_str("hello"))
+        assert s.send(h, "answer")
+        let answer = s.outgoing()
+        let response = ip_parse(answer[0].data) ?? fail ProxyError.Invalid
+        assert response.src == exit_ip(dst)
+        let spoof = response.clone()
+        spoof.src = peer_ip(b)
+        assert c.receive(b, spoof, false, 5) is .None
+        assert c.read(id) is .None
+        assert c.receive(b, response, false, 6) is .None
+        assert c.read(id) == .Some(std.bytes.of_str("answer"))
+        let other = p.clone()
+        other.dst = exit_ip(std.sys.SocketAddr.localhost_v6(8001))
+        let h2 = s.receive(a, other, true, 7) ?? fail ProxyError.Invalid
+        assert h2 != h
+        assert s.destination(h2) == .Some(std.sys.SocketAddr.localhost_v6(8001))
+        s.revoke(a)
+        assert s.closed(h2) && s.closed(h)
+    }
+}

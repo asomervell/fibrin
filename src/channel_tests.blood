@@ -1,0 +1,28 @@
+namespace fibrin
+
+test "SSH session enforces the receive window and refuses trailing bytes" {
+    let ch = ChannelState {}
+    let msg = channel_msg(94, 0)
+    ssh_string(mut msg, "test")
+    assert ch.receive(msg)?
+    assert ch.rx == std.bytes.of_str("test")
+    ch.credit = 3
+    assert (try ch.receive(msg)) is .Err(.Limit)
+    msg.push(7)
+    assert (try ch.receive(msg)) is .Err(.Invalid)
+    assert (try ch.receive([94u8, 0, 0])) is .Err(.Invalid)
+}
+
+test "SSH sends no more data than the peer window and handles half close" {
+    let ch = ChannelState { remote: 9, window: 2, max_packet: 10 }
+    ch.tx.push_bytes("hello")
+    let .Some(first) = ch.next_data() else { assert false
+        return }
+    assert first == [94u8, 0,0,0,9, 0,0,0,2, 104,101]
+    assert ch.next_data().is_none()
+    assert ch.receive([93u8, 0,0,0,0, 0,0,0,3])?
+    assert ch.next_data().is_some()
+    assert ch.tx.is_empty()
+    assert ch.receive([96u8,0,0,0,0])?
+    assert (try ch.receive([94u8,0,0,0,0,0,0,0,1,97])) is .Err(.Invalid)
+}

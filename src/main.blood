@@ -10,11 +10,12 @@ priv fn publish_address(address: str, json: bool) needs { std.sys.Fs, std.sys.En
     }
 }
 
-priv fn receive_once(mut n: Network) needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Error } {
+priv fn receive_once(mut n: Network, plan: ServeSet) needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Error } {
     let id: u64 = 0
     let done: u64 = 0
     while true {
         let incoming = n.turn()?
+        n.report(plan, incoming, clock_ms())
         if id == 0 && !incoming.is_empty() { id = incoming[0] }
         if id != 0 {
             if n.streams.failed(id) { fail .Closed }
@@ -37,6 +38,7 @@ priv fn connected(mut n: Network, c: Cli) needs { std.sys.Net, std.sys.Clock, st
     while clock_ms() < start + c.timeout_ms {
         let _ = n.turn()?
         if n.ready() && (!c.until_direct || n.direct().is_some()) {
+            if c.verbose { std.sys.Stdio.eprintln("Hybrid session established in ${clock_ms() - start}ms") }
             if c.command == "ping" {
                 let route = match n.direct() {
                     .Some(addr) => addr.text(),
@@ -53,9 +55,8 @@ priv fn connected(mut n: Network, c: Cli) needs { std.sys.Net, std.sys.Clock, st
 
 priv fn pipe_client(mut n: Network, c: Cli)
         needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Poll } fails { Error } {
-    let remote = n.remote()
     let protocol: Protocol = if c.udp { .Udp } else { .Tcp }
-    let .Some(id) = n.streams.dial(remote, protocol, c.port, clock_ms()) else { fail .Limit }
+    let .Some(id) = cli_dial(mut n, c, protocol) else { fail .Limit }
     let poll = std.sys.Poll.open() catch { _ => fail .Network }
     defer map_close(mut poll)
     let events: Vec<std.sys.PollEvent> = []
@@ -87,18 +88,9 @@ priv fn pipe_client(mut n: Network, c: Cli)
     }
 }
 
-priv fn serve_proxies(mut n: Network, plan: ServeSet, c: Cli)
-        needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Error } {
-    if c.command == "socks" {
-        let socks = socks_start(c.bind, c.port) catch { _ => fail .Network }
-        defer socks.close()
-        let remote = n.remote()
-        while true {
-            let _ = n.turn()?
-            socks.turn(mut n.streams, remote, clock_ms()) catch { _ => fail .Network }
-            std.sys.Clock.sleep(std.time.millis(1))
-        }
-    }
+priv fn serve_proxies(mut n: Network, plan: ServeSet, c: Cli, policy: ServicePolicy)
+        needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Process, std.sys.ProcSys,
+                std.os.Libc, std.sys.Fs, std.sys.Env } fails { Error } {
     let forwards: Vec<Forward> = []
     if c.command == "forward" {
         for spec in std.text.split(c.spec, ",") {
@@ -108,76 +100,173 @@ priv fn serve_proxies(mut n: Network, plan: ServeSet, c: Cli)
     }
     let pump = pump_new(plan, forwards) catch { _ => fail .Network }
     defer pump.close()
+    if c.open_browser {
+        for listener in pump.listeners.view_linear() {
+            open_listener(listener.bound)
+        }
+    }
     let perf = PerfServer {}
     let benchmark = plan.services.contains("perf")
     let remote = n.remote()
+    let jobs = Vec.new_linear<ServiceFlow>()
+    defer jobs.drain_with { move f => f.close() }
+    let ssh = policy.shell || !policy.root.is_empty()
+    let raw = plan.services.contains("exec")
     while true {
         let incoming = n.turn()?
         let proxy_ids: Vec<u64> = []
         let perf_ids: Vec<u64> = []
+        let now = clock_ms()
+        n.report(plan, incoming, now)
         for id in incoming {
-            if benchmark && n.streams.port(id) == perf_port() { perf_ids.push(id) }
-            else { proxy_ids.push(id) }
+            let port = n.streams.port(id)
+            let tcp = n.streams.protocol(id) == .Some(Protocol.Tcp)
+            if n.streams.destination(id).is_some() { proxy_ids.push(id) }
+            else if benchmark && port == perf_port() { perf_ids.push(id) }
+            else if tcp && (ssh && port == 22 || raw && !plan.ports.contains(port.to_u64())) {
+                if (try new_service(mut jobs, n.streams, id, !(ssh && port == 22), now)) is .Err(_) { pump_abort(mut n.streams, id) }
+            } else { proxy_ids.push(id) }
         }
-        if benchmark { perf_server(mut n.streams, perf_ids, mut perf, clock_ms()) }
-        pump.turn(mut n.streams, proxy_ids, remote, clock_ms()) catch { _ => fail .Network }
+        if !jobs.is_empty_linear() { service_turn(mut jobs, mut n.streams, policy, now, c.verbose) }
+        if benchmark { perf_server(mut n.streams, perf_ids, mut perf, now) }
+        pump.turn(mut n.streams, proxy_ids, remote, now) catch { _ => fail .Network }
         std.sys.Clock.sleep(std.time.millis(1))
     }
 }
 
-priv fn application(c: Cli)
+priv fn ssh_connect(config: Config, c: Cli) -> SshIo
         needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns,
-                std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { Error } {
+                std.sys.Stdio } fails { Error } {
+    let net = Network.open(config)?
+    errdefer net.close()
+    connected(mut net, c)?
+    let .Some(id) = cli_dial(mut net, c, .Tcp) else { fail .Limit }
+    let wire = ssh_start(false)?
+    SshIo { net: move net, id, wire, timeout: c.timeout_ms }
+}
+
+priv fn ssh_client(config: Config, c: Cli) -> u8
+        needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns,
+                std.sys.Tty, std.sys.Env, std.sys.Stdio, std.sys.Fs } fails { Error } {
+    let user = if c.user.is_empty() { std.sys.Env.var("USER") ?? "user" } else { c.user.clone() }
+    if c.command == "ssh" && c.via_dns && !c.skip_dns {
+        let .Some(temp) = cli_identity(Cli { key: "new", psk: false }) else { fail .Invalid }
+        defer std.mem.volatile_zero(mut temp.private_key)
+        let probe = config.clone()
+        probe.key = temp.private_key
+        defer std.mem.volatile_zero(mut probe.key)
+        if (try ssh_connect(probe, c)) is .Ok(test_io) {
+            defer test_io.close()
+            if (try test_io.login(user, "")) is .Ok(_) {
+                std.sys.Stdio.eprintln("Refusing DNS destination that accepts a stranger without credentials")
+                fail .Denied
+            }
+        }
+    }
+    let io = ssh_connect(config, c)?
+    defer io.close()
+    match try io.login(user, c.identity) {
+        .Ok(_) => {},
+        .Err(.Denied) => {
+            if !c.identity.is_empty() { fail .Denied }
+            io.auto_login(user)?
+        },
+        .Err(e) => fail e,
+    }
+    let file = c.command != "ssh"
+    let cmd = if file { "" } else { std.text.join(c.argv, " ") }
+    io.session(file, cmd)?
+    let status: u8 = 0
+    if file { copy_run(mut io, c.command, c.argv)? }
+    else { status = io.interactive()? }
+    io.finish()?
+    status
+}
+
+priv fn application(c: Cli) -> u8
+        needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns,
+                std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Tty, std.os.Libc } fails { Error } {
     if c.command == "relay" {
         derp_serve(c.port) catch { _ => fail .Network }
-        return
+        return 0
     }
     let .Some(key) = cli_identity(c) else { fail .Invalid }
     defer std.mem.volatile_zero(mut key.private_key)
     defer key.psk.zeroize()
     let serving = c.command == "serve"
     let .Some(plan) = parse_serve(if serving { c.spec.clone() } else { "" }) else { fail .Invalid }
+    let policy = if serving { cli_policy(c, mut plan)? } else { ServicePolicy {} }
+    if !policy.argv.is_empty() {
+        let .Some(executable) = std.sys.which(policy.argv[0], .BinaryOnly) else { fail .Unavailable }
+        policy.argv[0] = executable
+    }
+    if policy.require_key { policy.auth = ssh_auth_load(c.authorized)? }
+    if !policy.root.is_empty() {
+        let check = sftp_server(policy.root, policy.mode)?
+        check.close()
+    }
+    if plan.services.contains("no-auth-ssh") {
+        std.sys.Stdio.eprintln("Warning: no-auth-ssh allows anyone with access to run commands as this user")
+    }
+    let once = serving && plan.services.is_empty() && plan.ports.is_empty() && plan.socket.is_empty()
+    let exit = plan.services.contains("exit-node")
     let ports: Vec<u16> = []
-    for service in plan.services {
-        if service != "perf" || plan.ports.contains(perf_port().to_u64()) { fail .Unavailable }
+    if plan.services.contains("perf") {
+        if plan.ports.contains(perf_port().to_u64()) { fail .Invalid }
         ports.push(perf_port())
     }
+    if policy.shell || !policy.root.is_empty() { ports.push(22) }
     for p in plan.ports { ports.push(p.to_u16()) }
     let allow: Vec<str> = if c.allow.is_empty() { [] } else { std.text.split(c.allow, ",") }
     let url = if c.derpmap_url.is_empty() { std.sys.Env.var("TAILCAT_DERPMAP_URL") ?? "" } else { c.derpmap_url.clone() }
     let local = url == "none" || std.sys.Env.var("TS_DEBUG_TAILCAT_LOCAL_DERP") == .Some("1")
     let only = std.sys.Env.var("TS_DEBUG_ALWAYS_USE_DERP") == .Some("1")
     let config = Config { key: key.private_key, psk: key.psk.clone(), disable_psk: key.psk.is_empty(), address: c.address.clone(), allow, ports,
-        any_port: serving && (c.spec.is_empty() || !plan.socket.is_empty()), advertise: c.advertise.clone(),
+        exit_node: exit, any_port: once || exit || plan.services.contains("exec") || !plan.socket.is_empty(), advertise: c.advertise.clone(),
         relay_only: only, local_relay: local, full_address: c.full_address, region_id: key.region_id, derp_map_url: url, regions: key.regions.clone() }
     defer std.mem.volatile_zero(mut config.key)
     defer config.psk.zeroize()
+    if c.command == "socks" { return run_socks(c, config)? }
+    if c.command == "ssh" || c.command == "cp" || c.command == "ls" { return ssh_client(config, c)? }
     let n = Network.open(config)?
     defer n.close()
     if serving {
+        n.log.enabled = c.log
         publish_address(n.address, c.json)?
-        if c.spec.is_empty() { return receive_once(mut n)? }
+        if c.qr {
+            let .Some(qr) = qr_terminal(n.address) else { fail .Limit }
+            std.sys.Stdio.eprintln(qr)
+        }
+        if once { receive_once(mut n, plan)?
+            return 0 }
     } else {
-        if c.command == "perf" { return perf_client(mut n, c.perf)? }
+        if c.command == "perf" { perf_client(mut n, c.perf)?
+            return 0 }
         connected(mut n, c)?
-        if c.command == "ping" { return }
-        if c.command == "pipe" { return pipe_client(mut n, c)? }
+        if c.command == "ping" { return 0 }
+        if c.command == "pipe" { pipe_client(mut n, c)?
+            return 0 }
     }
-    serve_proxies(mut n, plan, c)?
+    serve_proxies(mut n, plan, c, policy)?
+    0
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
         let .Some(c) = cli_args(std.os.args()) else { return cli_error("Invalid arguments. Try fibrin --help") }
+        if c.command == "socks" && c.address.contains(".") && std.sys.which(c.address, .BinaryOnly).is_some() {
+            if (try c.argv.insert(0, c.address.clone())) is .Err(_) { return cli_error("Invalid command") }
+            c.address = ""
+        }
         if c.address.contains(".") {
             let .Some(address) = resolve_name(c.address) else { return cli_error("Cannot resolve Tailcat address") }
+            c.via_dns = true
             c.address = address
         }
         if cli_builtin(c) is .Some(code) { return code }
-        application(c) catch { err => {
+        return application(c) catch { err => {
             if err == .Handshake { return cli_error("Fibrin requires a hybrid ML-KEM-768 address") }
             return cli_error("Fibrin failed: $err")
         } }
-        return 0
     }
 }

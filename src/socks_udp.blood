@@ -1,0 +1,140 @@
+namespace fibrin
+
+// RFC 1928 section 7. One UDP listener per control connection. Restrict
+// sources to loopback, then pin the first valid sender for this association.
+struct SocksAssociation {
+    control: Proxy
+    fd: std.os.Fd
+    port: u16
+    peer: Option<std.sys.SocketAddr> = .None
+    flows: Vec<SocksDatagram> = []
+}
+
+struct SocksDatagram {
+    route: u64
+    target: SocksTarget
+    header: Vec<u8>
+    last: u64
+    id: u64 = 0
+    pending: Vec<Vec<u8>> = []
+}
+
+fn SocksAssociation.close(move a: SocksAssociation) needs { std.sys.Net } {
+    let SocksAssociation { control, fd, .. } = move a
+    control.close()
+    std.sys.Net.close_quiet(move fd)
+}
+
+fn socks_associate(move control: Proxy, bind: std.sys.SocketAddr, port: u16) -> SocksAssociation
+        needs { std.sys.Net } fails { ProxyError } {
+    errdefer control.close()
+    let raw = std.sys.bind_udp(bind.with_port(0)) catch { _ => fail .Io }
+    let fd = proxy_nonblocking(move raw)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    let assigned = std.sys.Net.local_port(fd) catch { _ => fail .Io }
+    let reply: Vec<u8> = [5, 0, 0]
+    match bind.ip() {
+        .V4(ip) => {
+            reply.push(1)
+            reply.push_bytes(ip.octets())
+        }
+        .V6(ip) => {
+            reply.push(4)
+            reply.push_bytes(ip.octets())
+        }
+    }
+    reply.push_u16_be(assigned)
+    control.write(reply)?
+    SocksAssociation { control, fd, port }
+}
+
+priv fn SocksAssociation.enqueue(mut a: SocksAssociation, mut pool: SocksPool, from: std.sys.SocketAddr,
+        packet: [u8], now: u64) needs { std.sys.Dns } {
+    if a.peer is .Some(peer) {
+        if peer != from { return }
+    } else {
+        if a.port != 0 && from.port() != a.port { return }
+        if socks_bind(from.ip().text(), from.port()) is .None { return }
+    }
+    if packet.len() < 7 { return }
+    for i in 0..a.flows.len() {
+        let end = a.flows[i].header.len()
+        if packet.len() < end || !std.slice.eq(packet[0..end], a.flows[i].header) { continue }
+        if packet.len() - end > 1232 || a.flows[i].pending.len() >= 8 { return }
+        a.flows[i].pending.push(std.slice.to_vec(packet[end..]))
+        a.flows[i].last = now
+        return
+    }
+    if a.flows.len() >= 32 { return }
+    let .Connect(target) = socks_request(packet, pool.fallback, true) else { return }
+    if packet.len() - target.end > 1232 { return }
+    let .Some(route) = pool.lookup(target.address, now) else { return }
+    a.peer = .Some(from)
+    let header = std.slice.to_vec(packet[0..target.end])
+    let data = std.slice.to_vec(packet[target.end..])
+    a.flows.push(SocksDatagram { route, header, target, last: now, pending: [data] })
+}
+
+priv fn SocksDatagram.exchange(mut flow: SocksDatagram, mut route: SocksRoute, fd: std.os.Fd,
+        peer: std.sys.SocketAddr, now: u64) -> bool needs { std.sys.Net, std.sys.Random } {
+    if route.failed || now >= flow.last + 120000 { return false }
+    if !route.ready { return true }
+    if flow.id == 0 {
+        let .Some(id) = route.dial(flow.target, .Udp, now) else { return false }
+        flow.id = id
+    }
+    if route.streams.closed(flow.id) { return false }
+    if !flow.pending.is_empty() {
+        let batch = std.mem.take(mut flow.pending)
+        for packet in batch {
+            if !route.streams.writable(flow.id) { flow.pending.push(packet.clone()) }
+            else if !route.streams.send(flow.id, packet) { return false }
+        }
+    }
+    for _ in 0..8 {
+        let .Some(data) = route.streams.read(flow.id) else { break }
+        let reply = flow.header.clone()
+        reply.push_bytes(data)
+        let .Ok(n) = try std.sys.Net.send_to(fd, peer, reply) else { continue }
+        if n == reply.len() { flow.last = now }
+    }
+    true
+}
+
+priv fn SocksAssociation.poll(mut a: SocksAssociation, mut pool: SocksPool, now: u64)
+        needs { std.sys.Net, std.sys.Random, std.sys.Dns } fails { ProxyError } {
+    a.control.turn()?
+    if a.control.read()? is .Some(_) { fail .Closed }
+    for _ in 0..8 {
+        let bytes = std.bytes.Bytes.new()
+        let packet = std.sys.Net.recv_from(a.fd, mut bytes, 1500) catch { e => {
+            if e.kind is .WouldBlock { break }
+            fail .Io
+        } }
+        a.enqueue(mut pool, packet.addr, bytes.view_of(), now)
+    }
+    let .Some(peer) = a.peer else { return }
+    let i = a.flows.len()
+    while i > 0 {
+        i -= 1
+        let idx = a.flows[i].route
+        if !a.flows[i].exchange(mut pool.routes[idx], a.fd, peer, now) {
+            pool.routes[idx].streams.remove(a.flows[i].id)
+            let _ = a.flows.swap_remove(i) catch { _ => fail .Invalid }
+        }
+    }
+}
+
+fn Socks.poll_udp(mut s: Socks, now: u64) needs { std.sys.Net, std.sys.Random, std.sys.Dns } {
+    let keep = Vec.new_linear<SocksAssociation>()
+    while !s.associations.is_empty_linear() {
+        let .Some(a) = s.associations.try_pop() else { break }
+        if (try a.poll(mut s.pool, now)) is .Ok(_) { keep.push_linear(move a) }
+        else {
+            for f in a.flows { s.pool.routes[f.route].streams.remove(f.id) }
+            a.close()
+        }
+    }
+    let empty = std.mem.replace(mut s.associations, move keep)
+    empty.drain_with { move a => a.close() }
+}

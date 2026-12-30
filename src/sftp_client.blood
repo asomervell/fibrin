@@ -1,0 +1,118 @@
+namespace fibrin
+
+// Copy only ordinary files and directories. Entries supplied by a remote
+// directory are single path components and never interpreted as paths.
+fn ScPath.child(p: ScPath, name: str) -> ScPath fails { Error } {
+    if !sc_leaf(name) { fail .Denied }
+    let path = std.path.join(p.path, name)
+    if path.len() > 16384 { fail .Limit }
+    ScPath { remote: p.remote, path }
+}
+
+priv fn sc_stat(mut c: ScClient, mut io: SshIo, p: ScPath) -> Option<ScAttrs>
+        needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random } fails { Error } {
+    if !p.remote { return sc_local_stat(p.path)? }
+    let a = c.stat(mut io, p.path, false)?
+    if a is .Some(entry) && (entry.mode & 61440) == 40960 { fail .Denied }
+    a
+}
+
+priv fn sc_directory(mut c: ScClient, mut io: SshIo, dest: ScPath)
+        needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random } fails { Error } {
+    if sc_stat(mut c, mut io, dest)? is .Some(a) {
+        if a.mode & 61440 != 16384 { fail .Denied }
+        return
+    }
+    if dest.remote {
+        let body = sc_string(dest.path)
+        body.push_u32_be(4)
+        body.push_u32_be(448)
+        c.call(mut io, 14, body)?.expect(101)?
+    } else {
+        std.sys.Fs.create_dir_mode(dest.path, 448) catch { _ => fail .Denied }
+    }
+}
+
+priv fn sc_children(mut c: ScClient, mut io: SshIo, from: ScPath) -> Vec<str>
+        needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random } fails { Error } {
+    let names: Vec<str> = []
+    if from.remote {
+        for entry in c.entries(mut io, from.path)? { names.push(entry.name.clone()) }
+    } else {
+        let dir = std.sys.Fs.list(from.path) catch { _ => fail .Denied }
+        for entry in dir { names.push(entry.name.clone()) }
+    }
+    names
+}
+
+// For same-server copies compare canonical names before creating anything.
+// SFTP REALPATH usually only succeeds for paths that already exist.
+priv fn sc_distinct_tree(mut c: ScClient, mut io: SshIo, from: ScPath, dest: ScPath)
+        needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random } fails { Error } {
+    let source = c.realpath(mut io, from.path)?
+    let directory = dest.path.clone()
+    if sc_stat(mut c, mut io, dest)? is .None {
+        directory = std.path.parent(dest.path) ?? "."
+        if directory.is_empty() { directory = "." }
+    }
+    let to = c.realpath(mut io, directory)?
+    if source == "/" || to == source || to.starts_with("$source/") { fail .Denied }
+}
+
+priv fn sc_tree(mut c: ScClient, mut io: SshIo, from: ScPath, dest: ScPath, cfg: ScArgs, depth: u64)
+        needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Error } {
+    if depth > 64 || c.visited >= 100000 { fail .Limit }
+    c.visited += 1
+    let .Some(a) = sc_stat(mut c, mut io, from)? else { fail .Invalid }
+    if a.mode & 61440 == 16384 {
+        if !cfg.recursive { fail .Invalid }
+        if !from.remote && !dest.remote { fail .Invalid }
+        if from.remote && dest.remote && depth == 0 { sc_distinct_tree(mut c, mut io, from, dest)? }
+        sc_directory(mut c, mut io, dest)?
+        for name in sc_children(mut c, mut io, from)? {
+            sc_tree(mut c, mut io, from.child(name)?, dest.child(name)?, cfg, depth + 1)?
+        }
+        if cfg.preserve && !dest.remote {
+            let fd = std.sys.Fs.open(dest.path, .ReadNonBlockNoFollow) catch { _ => fail .Denied }
+            defer std.sys.Fs.close_quiet(move fd)
+            sc_preserve_local(fd, a)?
+        }
+    } else {
+        if a.mode & 61440 != 32768 || a.flags & 1 == 0 || a.size > std.i64.MAX.to_u64() { fail .Invalid }
+        c.progress(from.path, 0, a.size, false)
+        if !dest.remote {
+            if !from.remote { fail .Invalid }
+            sc_download(mut c, mut io, from.path, dest.path, a, cfg.preserve)?
+        } else if from.remote {
+            sc_remote_copy(mut c, mut io, from.path, dest.path, a)?
+        } else {
+            sc_upload(mut c, mut io, from.path, dest.path, a)?
+        }
+    }
+    if cfg.preserve && dest.remote { c.preserve(mut io, dest.path, a)? }
+    if a.mode & 61440 == 32768 { c.progress(from.path, a.size, a.size, true) }
+}
+
+fn copy_run(mut io: SshIo, command: str, args: Vec<str>)
+        needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Tty } fails { Error } {
+    let .Some(cfg) = sc_args(command, args) else { fail .Invalid }
+    sc_init(mut io)?
+    if command == "ls" { return sc_list(mut io, cfg)? }
+    let c = ScClient { terminal: sc_terminal() }
+    let .Ok(target) = try cfg.paths.pop() else { fail .Invalid }
+    let sources = sc_sources(mut c, mut io, cfg.paths)?
+    let directory = false
+    if sc_stat(mut c, mut io, target)? is .Some(a) {
+        directory = a.mode & 61440 == 16384
+        if !directory && a.mode & 61440 != 32768 { fail .Denied }
+    }
+    if !directory && (sources.len() > 1 || target.path.ends_with("/")) { fail .Invalid }
+    for source in sources {
+        let dest = target.clone()
+        if directory && source.path != "." && source.path != "/" && !source.path.ends_with("/.") {
+            let name = std.path.file_name(source.path) catch { _ => fail .Invalid }
+            dest = target.child(name)?
+        }
+        sc_tree(mut c, mut io, source, dest, cfg, 0)?
+    }
+}

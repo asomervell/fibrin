@@ -1,5 +1,17 @@
 namespace fibrin
 
+priv fn socks_test_turn(mut socks: Socks, mut client: Streams, remote: [u8], now: u64)
+        needs { std.sys.Net, std.sys.Random, std.sys.Dns } fails { ProxyError } {
+    if socks.pool.routes.is_empty() {
+        socks.pool.fallback = "server"
+        socks.pool.routes.push(SocksRoute { address: "server", remote: std.slice.to_vec(remote),
+            streams: Streams.new([]), ready: true, last: now })
+    }
+    socks.pool.routes[0].streams = std.mem.replace(mut client, Streams.new([]))
+    socks.turn(now)?
+    client = std.mem.replace(mut socks.pool.routes[0].streams, Streams.new([]))
+}
+
 priv fn socks_test_connect(s: Socks) -> Proxy needs { std.sys.Net } fails { ProxyError } {
     let fd = std.sys.Net.connect(s.bound, .Some(std.os.Timespec { sec: 2, nsec: 0 })) catch { _ => fail .Io }
     let ready = proxy_nonblocking(move fd)?
@@ -9,12 +21,12 @@ priv fn socks_test_connect(s: Socks) -> Proxy needs { std.sys.Net } fails { Prox
 // Drive both ends of the real loopback socket while waiting. A fixed
 // number of turns can complete before the kernel delivers a fragment.
 priv fn socks_test_read(mut p: Proxy, size: u64, mut socks: Socks, mut client: Streams, remote: [u8]) -> Vec<u8>
-        needs { std.sys.Net, std.sys.Random, std.sys.Clock } fails { ProxyError } {
+        needs { std.sys.Net, std.sys.Random, std.sys.Dns, std.sys.Clock } fails { ProxyError } {
     let bytes: Vec<u8> = []
     let deadline = clock_ms() + 2000
     while bytes.len() < size {
         if clock_ms() >= deadline { fail .Io }
-        socks.turn(mut client, remote, clock_ms())?
+        socks_test_turn(mut socks, mut client, remote, clock_ms())?
         if p.read()? is .Some(chunk) {
             if chunk.is_empty() { fail .Closed }
             bytes.push_bytes(chunk)
@@ -35,9 +47,9 @@ test "SOCKS5 is loopback-only and refuses unsupported destinations and commands 
         let remote = [2u8; 32]
         let requests: Vec<Vec<u8>> = [
             [5, 1, 2],
-            [5, 1, 0, 5, 1, 0, 1, 127, 0, 0, 1, 0, 80],
-            [5, 1, 0, 5, 3, 0, 1, 127, 0, 0, 1, 0, 53],
-            [5, 1, 0, 5, 1, 0, 3, 1, 65, 0, 80],
+            [5, 1, 0, 5, 1, 0, 1, 127, 0, 0, 1, 0, 0],
+            [5, 1, 0, 5, 2, 0, 1, 127, 0, 0, 1, 0, 53],
+            [5, 1, 0, 5, 1, 0, 3, 2, 116, 99, 0, 80],
             [5, 1, 0, 5, 1, 0, 9],
         ]
         let codes = [255u8, 2, 7, 2, 8]
@@ -67,7 +79,7 @@ test "SOCKS5 waits for server.tailcat and preserves pipelined application bytes"
         let user = socks_test_connect(socks)?
         defer user.close()
         user.write([5, 2, 2])?
-        socks.turn(mut client, b, clock_ms())?
+        socks_test_turn(mut socks, mut client, b, clock_ms())?
         assert user.read()? is .None
         user.write([0, 5, 1, 0, 3, 14])?
         assert std.slice.eq(socks_test_read(mut user, 2, mut socks, mut client, b)?, [5u8, 0])
@@ -78,7 +90,7 @@ test "SOCKS5 waits for server.tailcat and preserves pipelined application bytes"
         let deadline = clock_ms() + 2000
         let incoming: Vec<u64> = []
         while incoming.is_empty() && clock_ms() < deadline {
-            socks.turn(mut client, b, clock_ms())?
+            socks_test_turn(mut socks, mut client, b, clock_ms())?
             incoming = pump_route(mut client, mut server, a, true, clock_ms())
         }
         assert user.read()? is .None
@@ -91,7 +103,7 @@ test "SOCKS5 waits for server.tailcat and preserves pipelined application bytes"
         while clock_ms() < deadline && (!server.eof(id) || response.len() < 27) {
             let tick = clock_ms()
             let _ = pump_route(mut server, mut client, b, false, tick)
-            socks.turn(mut client, b, tick)?
+            socks_test_turn(mut socks, mut client, b, tick)?
             let _ = pump_route(mut client, mut server, a, true, tick)
             if user.read()? is .Some(bytes) { response.push_bytes(bytes) }
         }
@@ -102,5 +114,89 @@ test "SOCKS5 waits for server.tailcat and preserves pipelined application bytes"
         assert std.slice.eq(response[4..20], peer_ip(a))
         assert std.slice.eq(response[22..], "world")
         proxy_expect(mut user, [])?
+    }
+}
+
+test "SOCKS5 distinguishes a hybrid hostname from the default and routed IPs" {
+    provide { std.sys.Host } {
+        let addr = make_address([1u8; 32], [2u8; 32], [3u8; 16], true, 1, [])
+        assert addr.len() <= 255 && !addr.is_empty()
+        let req: Vec<u8> = [5, 1, 0, 3, addr.len().to_u8()]
+        req.push_bytes(addr)
+        req.push_u16_be(8080)
+        for i in 0..req.len() { assert socks_request(req[0..i], "", false) is .Wait }
+        let .Connect(direct) = socks_request(req, "", false) else { fail ProxyError.Invalid }
+        assert direct.address == addr && direct.port == 8080 && direct.endpoint.is_none()
+        let local: Vec<u8> = [5, 1, 0, 3, 0, 0, 80]
+        assert socks_request(local, "", false) is .Refuse(2)
+        let .Connect(svc) = socks_request(local, addr, false) else { fail ProxyError.Invalid }
+        assert svc.endpoint.is_none() && svc.port == 80 && svc.address == addr
+        let ip: Vec<u8> = [5, 1, 0, 1, 127, 0, 0, 1, 0, 53]
+        assert socks_request(ip, "", false) is .Refuse(2)
+        let .Connect(exit) = socks_request(ip, addr, false) else { fail ProxyError.Invalid }
+        assert exit.endpoint == .Some(std.sys.SocketAddr.localhost(53))
+        let ipv6: Vec<u8> = [5, 1, 0, 4]
+        ipv6.push_bytes(exit_ip(std.sys.SocketAddr.localhost_v6(53)))
+        ipv6.push_u16_be(53)
+        let .Connect(six) = socks_request(ipv6, addr, false) else { fail ProxyError.Invalid }
+        assert six.endpoint == .Some(std.sys.SocketAddr.localhost_v6(53))
+        let host: Vec<u8> = [5, 1, 0, 3, 9]
+        host.push_bytes("localhost")
+        host.push_u16_be(53)
+        let .Connect(named) = socks_request(host, addr, false) else { fail ProxyError.Invalid }
+        assert named.endpoint == .Some(std.sys.SocketAddr.localhost(53))
+    }
+}
+
+test "SOCKS5 UDP relays only unfragmented datagrams from the associated loopback port" {
+    provide { std.sys.Host } {
+        let a = [1u8; 32]
+        let b = [2u8; 32]
+        let client = Streams.new(a)
+        let server = Streams.new(b)
+        server.enable_exit()
+        let socks = socks_start("127.0.0.1", 0)?
+        defer socks.close()
+        let user = socks_test_connect(socks)?
+        defer user.close()
+        let sender = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move sender)
+        let bad = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move bad)
+        let request: Vec<u8> = [5, 1, 0, 5, 3, 0, 1, 0, 0, 0, 0]
+        request.push_u16_be(std.sys.Net.local_port(sender)?)
+        user.write(request)?
+        let response = socks_test_read(mut user, 12, mut socks, mut client, b)?
+        assert std.slice.eq(response[0..10], [5u8,0,5,0,0,1,127,0,0,1])
+        let relay = std.sys.SocketAddr.localhost(std.bytes.load_u16_be(response, 10))
+        let udp: Vec<u8> = [0, 0, 0, 1, 127, 0, 0, 1, 0, 53]
+        udp.push_bytes("data")
+        assert std.sys.Net.send_to(bad, relay, udp)? == 14
+        udp[2] = 1
+        assert std.sys.Net.send_to(sender, relay, udp)? == 14
+        udp[2] = 0
+        assert std.sys.Net.send_to(sender, relay, udp)? == 14
+        let deadline = clock_ms() + 2000
+        let incoming: Vec<u64> = []
+        while incoming.is_empty() && clock_ms() < deadline {
+            socks_test_turn(mut socks, mut client, b, clock_ms())?
+            incoming = pump_route(mut client, mut server, a, true, clock_ms())
+        }
+        assert incoming.len() == 1
+        let id = incoming[0]
+        assert server.destination(id) == .Some(std.sys.SocketAddr.localhost(53))
+        assert server.read(id) == .Some(std.bytes.of_str("data"))
+        assert server.read(id).is_none()
+        assert server.send(id, "data")
+        let _ = pump_route(mut server, mut client, b, false, clock_ms())
+        socks_test_turn(mut socks, mut client, b, clock_ms())?
+        let received = std.bytes.Bytes.new()
+        let info = std.sys.Net.recv_from(sender, mut received, 1500)?
+        assert info.addr == relay && std.slice.eq(received.view_of(), udp)
+        user.finish()?
+        while !client.slots.is_empty() && clock_ms() < deadline {
+            socks_test_turn(mut socks, mut client, b, clock_ms())?
+        }
+        assert client.slots.is_empty() && socks.associations.is_empty_linear()
     }
 }

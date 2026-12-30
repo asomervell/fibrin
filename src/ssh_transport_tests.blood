@@ -1,0 +1,122 @@
+namespace fibrin
+
+priv fn st_drive(mut sender: SshTransport, mut receiver: SshTransport)
+        needs { std.sys.Random } fails { Error } {
+    let packet = sender.outgoing()
+    for i in 0..packet.len() {
+        assert receiver.feed(packet[i..(i + 1)])?.is_empty()
+    }
+}
+
+priv fn st_exchange_test(mut client: SshTransport, mut server: SshTransport)
+        needs { std.sys.Random } fails { Error } {
+    for i in 0..5 {
+        st_drive(mut client, mut server)?
+        st_drive(mut server, mut client)?
+    }
+    assert client.ready() && server.ready()
+    assert client.session_id().len() == 32
+    assert client.session_id() == server.session_id()
+}
+
+test "SSH transport authenticates both directions with fragmented input and coalesced packets" {
+    provide { std.sys.Host } {
+        let client = ssh_start(false)?
+        defer client.wipe()
+        let server = ssh_start(true)?
+        defer server.wipe()
+        st_exchange_test(mut client, mut server)?
+        let large = Vec.filled<u8>(32768, 93)
+        client.send([50, 1, 2, 3])?
+        client.send(large)?
+        let frames = server.feed(client.outgoing())?
+        assert frames.len() == 2
+        assert std.slice.eq(frames[0], [50u8, 1, 2, 3])
+        assert frames[1] == large
+        server.send([52])?
+        let reply = server.outgoing()
+        let messages = client.feed(reply)?
+        assert messages.len() == 1 && std.slice.eq(messages[0], [52u8])
+        assert (try client.feed(reply)) is .Err(.Handshake)
+        assert !client.ready()
+    }
+}
+
+test "SSH transport refuses invalid banners, enormous packets and sends before key confirmation" {
+    provide { std.sys.Host } {
+        let client = ssh_start(false)?
+        defer client.wipe()
+        assert (try client.send([5])) is .Err(.Handshake)
+        assert (try client.feed("SSH-1.5-unsupported\r\n")) is .Err(.Handshake)
+        let server = ssh_start(true)?
+        defer server.wipe()
+        assert server.feed("SSH-2.0-peer\r\n")?.is_empty()
+        assert (try server.feed([255, 255, 255, 255])) is .Err(.Limit)
+    }
+}
+
+test "SSH transport rejects modified authenticated packet and retires the keys" {
+    provide { std.sys.Host } {
+        let client = ssh_start(false)?
+        defer client.wipe()
+        let server = ssh_start(true)?
+        defer server.wipe()
+        st_exchange_test(mut client, mut server)?
+        client.send([50, 7])?
+        let packet = client.outgoing()
+        packet[8] ^= 1
+        assert (try server.feed(packet)) is .Err(.Handshake)
+        assert !server.ready()
+        assert (try server.feed([])) is .Err(.Closed)
+    }
+}
+
+test "SSH transport keeps session identity and queues messages during rekey" {
+    provide { std.sys.Host } {
+        let client = ssh_start(false)?
+        defer client.wipe()
+        let server = ssh_start(true)?
+        defer server.wipe()
+        st_exchange_test(mut client, mut server)?
+        let id = client.session_id()
+        assert client.pq && server.pq
+        client.tx.count = ST_REKEY_LIMIT
+        client.send([52])?
+        assert !client.ready()
+        st_drive(mut client, mut server)?
+        st_drive(mut server, mut client)?
+        st_drive(mut client, mut server)?
+        st_drive(mut server, mut client)?
+        let messages = server.feed(client.outgoing())?
+        assert messages.len() == 1 && std.slice.eq(messages[0], [52u8])
+        assert server.session_id() == id && client.session_id() == id
+        assert server.ready() && client.ready()
+    }
+}
+
+test "SSH transport rejects a changed host signature and unknown key exchange" {
+    provide { std.sys.Host } {
+        let client = ssh_start(false)?
+        defer client.wipe()
+        let server = ssh_start(true)?
+        defer server.wipe()
+        st_drive(mut client, mut server)?
+        st_drive(mut server, mut client)?
+        st_drive(mut client, mut server)?
+        let data = server.outgoing()
+        let n = std.bytes.load_u32_be(data, 0).to_u64()
+        data[3+n-data[4].to_u64()] ^= 1
+        assert (try client.feed(data)) is .Err(.Handshake)
+        assert client.session_id().is_empty()
+        let other = ssh_start(false)?
+        defer other.wipe()
+        let peer = ssh_start(true)?
+        defer peer.wipe()
+        let changed = peer.outgoing()
+        let start = std.bytes.find(changed, 0, changed.len(), "mlkem768x25519-sha256")
+        changed[start] = 97
+        let curve = std.bytes.find(changed, 0, changed.len(), "curve25519-sha256")
+        changed[curve] = 97
+        assert (try other.feed(changed)) is .Err(.Handshake)
+    }
+}

@@ -1,0 +1,144 @@
+// Copyright (c) Tailscale Inc & contributors
+// SPDX-License-Identifier: BSD-3-Clause
+// Tailcat read-write and drop box modes, tailcat_sftp.go at 755f7077.
+namespace fibrin
+
+fn SftpServer.own(mut s: SftpServer, path: str, actual: str, st: std.sys.CStat) {
+    s.uploads.insert(path.clone(), SfUpload { path: actual.clone(), dev: std.sys.stat_dev(st), ino: std.sys.stat_ino(st) })
+}
+
+fn SfUpload.matches(u: SfUpload, st: std.sys.CStat) -> bool {
+    u.dev == std.sys.stat_dev(st) && u.ino == std.sys.stat_ino(st) && u.ino != 0
+}
+
+priv fn sf_flags(bits: u32) -> i32 {
+    let flags = std.os.O_NONBLOCK | std.os.o_nofollow()
+    if bits & 3 == 3 { flags |= std.os.O_RDWR }
+    else if bits & 2 != 0 { flags |= std.os.O_WRONLY }
+    else { flags |= std.os.O_RDONLY }
+    if bits & 4 != 0 { flags |= std.os.O_APPEND }
+    if bits & 8 != 0 { flags |= std.os.O_CREAT }
+    if bits & 32 != 0 { flags |= std.os.O_EXCL }
+    flags
+}
+
+priv fn sf_create(s: SftpServer, path: str) -> std.os.Fd
+        needs { std.os.Libc } fails { SfError } {
+    let loc = sf_location(s, path, false)?
+    defer loc.close()
+    loc.parent.open_at_bytes(loc.leaf, sf_flags(42), 420) catch { e => {
+        if e.code == std.os.EEXIST { fail .Exists }
+        fail sf_error(e)
+    } }
+}
+
+priv fn SftpServer.upload(mut s: SftpServer, path: str, bits: u32) -> std.os.Fd
+        needs { std.os.Libc, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { SfError } {
+    if bits & 11 != 10 || path.is_empty() || (!s.nested && path.contains("/")) { fail .Denied }
+    if s.uploads.len() >= 16384 && !s.uploads.contains(path) { fail .Failed }
+    let actual = if s.nested { path.clone() } else { sf_unique(path)? }
+    let fd = sf_create(s, actual) catch { e => {
+        if e != .Exists || !s.nested { fail e }
+        actual = sf_unique(path)?
+        sf_create(s, actual)?
+    } }
+    errdefer std.sys.Fs.close_quiet(move fd)
+    let st = fd.fstat() catch { e => fail sf_error(e) }
+    s.own(path, actual, st)
+    fd
+}
+
+priv fn SftpServer.regular(s: SftpServer, path: str, bits: u32) -> std.os.Fd
+        needs { std.os.Libc, std.sys.Fs } fails { SfError } {
+    if !s.writable && bits != 1 { fail .Denied }
+    let loc = sf_location(s, path, bits & 32 == 0)?
+    defer loc.close()
+    if (try loc.stat()) is .Ok(st) && std.sys.stat_meta(st).kind != .File { fail .Denied }
+    let fd = loc.parent.open_at_bytes(loc.leaf, sf_flags(bits), 420) catch { e => fail sf_error(e) }
+    errdefer std.sys.Fs.close_quiet(move fd)
+    let st = fd.fstat() catch { e => fail sf_error(e) }
+    if std.sys.stat_meta(st).kind != .File { fail .Denied }
+    if bits & 16 != 0 { std.sys.Fs.truncate(fd, 0) catch { _ => fail .Failed } }
+    fd
+}
+
+fn SftpServer.open_file(mut s: SftpServer, id: u32, mut p: SfReader) -> Vec<u8>
+        needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { SfError } {
+    let path = sf_path(s.cwd, p.text()?)?
+    let bits = p.word()?
+    let _ = p.attrs()?
+    if bits > 63 || bits & 3 == 0 || (bits & 2 == 0 && bits != 1) || (bits & 32 != 0 && bits & 8 == 0) { fail .Bad }
+    let handle = s.new_handle()?
+    let fd = if s.dropbox { s.upload(path, bits)? } else { s.regular(path, bits)? }
+    s.files.push_linear(SfFile { id: handle, fd: move fd, read: bits & 1 != 0,
+                                 write: bits & 2 != 0, append: !s.dropbox && bits & 4 != 0 })
+    sf_handle(id, handle)
+}
+
+priv fn SfFile.read_at(f: SfFile, id: u32, mut p: SfReader) -> Vec<u8>
+        needs { std.sys.Fs } fails { SfError } {
+    let offset = p.long()?
+    let size = std.num.min(32768u64, p.word()?.to_u64())
+    p.end()?
+    if !f.read { fail .Denied }
+    if offset > 0x7fffffffffffffff - size { fail .Bad }
+    let bytes = std.bytes.Bytes.with_capacity(size)
+    let n = std.sys.Fs.read_at(f.fd, offset, size, mut bytes) catch { _ => fail .Failed }
+    if n == 0 && size != 0 { fail .Eof }
+    let out = sf_packet(103, id)
+    sf_add(mut out, bytes.view_of())
+    out
+}
+
+priv fn SfFile.write_at(f: SfFile, mut p: SfReader) needs { std.sys.Fs } fails { SfError } {
+    let offset = p.long()?
+    let bytes = p.blob()?
+    p.end()?
+    if !f.write { fail .Denied }
+    if offset > 0x7fffffffffffffff - bytes.len() { fail .Bad }
+    if f.append {
+        std.sys.Fs.write_all(f.fd, bytes) catch { _ => fail .Failed }
+        return
+    }
+    let pos: u64 = 0
+    while pos < bytes.len() {
+        let n = std.sys.Fs.write_at(f.fd, offset + pos, bytes[pos..]) catch { _ => fail .Failed }
+        if n == 0 { fail .Failed }
+        pos += n
+    }
+}
+
+fn SftpServer.file_op(s: SftpServer, kind: u8, id: u32, mut p: SfReader) -> Vec<u8>
+        needs { std.os.Libc, std.sys.Fs } fails { SfError } {
+    let handle = p.handle()?
+    for file in s.files.view_linear() {
+        if file.id != handle { continue }
+        if kind == 5 { return file.read_at(id, mut p)? }
+        if kind == 6 { file.write_at(mut p)? }
+        else if kind == 10 {
+            if !s.writable && !s.dropbox { fail .Denied }
+            sf_apply(file.fd, p.attrs()?, file.write)?
+        } else if kind == 200 {
+            p.end()?
+            if !file.write { fail .Denied }
+            std.sys.Fs.sync(file.fd, .Stable) catch { _ => fail .Failed }
+        } else {
+            p.end()?
+            let out = sf_packet(105, id)
+            sf_meta(mut out, file.fd.fstat() catch { e => fail sf_error(e) })
+            return out
+        }
+        return sf_status(id, 0)
+    }
+    if kind == 8 {
+        p.end()?
+        for dir in s.dirs {
+            if dir.id == handle {
+                let out = sf_packet(105, id)
+                out.push_bytes(dir.meta)
+                return out
+            }
+        }
+    }
+    fail .Failed
+}

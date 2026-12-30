@@ -1,0 +1,119 @@
+namespace fibrin
+
+// Copyright (c) Tailscale Inc & contributors
+// SPDX-License-Identifier: BSD-3-Clause
+// genKey, findRegionIDFromSubstring and Addr.Resolve at Tailcat 755f7077.
+
+priv struct CliRegion {
+    id: i64 = 0
+    regions: Vec<RelayRegion> = []
+}
+
+priv fn cli_match_region(values: [RelayRegion], name: str) -> Option<u64> {
+    if name.is_empty() || name == "list" { return .None }
+    let query = std.text.lower(name)
+    for i in 0..values.len() {
+        if std.text.lower(values[i].RegionCode) == query { return .Some(i) }
+    }
+    for i in 0..values.len() {
+        if std.text.lower(values[i].RegionName).contains(query) { return .Some(i) }
+    }
+    .None
+}
+
+// The map can come from an arbitrary URL. Never write terminal control
+// characters supplied by its author to the user's terminal.
+priv fn cli_region_label(value: str) -> str {
+    for ch in value.chars() {
+        if ch < 32 || ch >= 127 && ch <= 159 { return "?" }
+    }
+    value.clone()
+}
+
+priv fn cli_list_regions(mut values: Vec<RelayRegion>) needs { std.sys.Stdio } {
+    values.sort_by { a, b => a.RegionID.cmp(b.RegionID) }
+    for item in values {
+        let id = item.RegionID
+        let pad = if id < 10 { "    " } else if id < 100 { "   " } else { "  " }
+        let code = cli_region_label(item.RegionCode)
+        let name = cli_region_label(item.RegionName)
+        std.sys.Stdio.eprintln("$pad$id $code $name")
+    }
+}
+
+priv fn cli_custom_region(text: str) -> Option<CliRegion> {
+    let r = RelayRegion {}
+    for hostname in std.text.split(text, ",") {
+        if !dns_error(hostname).is_empty() || r.Nodes.len() == 256 { return .None }
+        r.Nodes.push(Relay { HostName: hostname.clone() })
+    }
+    .Some(CliRegion { regions: [r] })
+}
+
+// map_fetch has already filtered STUN-only nodes. Genkey omits IPv6
+// addresses for brevity, whereas resolve retains both address families.
+priv fn cli_embed_region(value: RelayRegion, genkey: bool) -> RelayRegion {
+    let r = value.clone()
+    if r.Nodes.len() > 2 { r.Nodes.truncate(2) }
+    if genkey {
+        for i in 0..r.Nodes.len() {
+            // The IPv4-only loopback relay stores its TLS leaf here instead
+            // of an IPv6 address. connect_region checks it against CertName.
+            if r.Nodes[i].HostName == "relay.fibrin.test" && r.Nodes[i].IPv6.starts_with("fibrin-") { continue }
+            r.Nodes[i].IPv6 = ""
+        }
+    }
+    r
+}
+
+priv fn cli_select_region(c: Cli, url: str) -> Result<CliRegion, str>
+        needs { http.Client, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio } {
+    let name = c.r#region
+    if c.client { return .Ok(CliRegion {}) }
+    if name == "-1" && c.embed_derp_map { return .Err("Cannot embed an automatic DERP region") }
+    if name == "-1" || name == "auto" || name.is_empty() && !c.fixed_region && !c.embed_derp_map {
+        return .Ok(CliRegion { id: -1 })
+    }
+    if name.contains(".") {
+        let .Some(custom) = cli_custom_region(name) else { return .Err("Invalid DERP hostname list") }
+        return .Ok(custom)
+    }
+    let id: i64 = -1
+    if digits_only(name) {
+        let .Some(n) = fwd_decimal(name, 2147483647) else { return .Err("Invalid region ID") }
+        if n == 0 { return .Err("Invalid region ID") }
+        id = n.to_i64()
+        if !c.embed_derp_map { return .Ok(CliRegion { id }) }
+    }
+    let .Some(values) = map_fetch(url, -1, true) else { return .Err("Cannot load DERP map") }
+    let index: u64 = 0
+    if name.is_empty() {
+        index = map_pick(values)
+    } else if id != -1 {
+        while index < values.len() && values[index].RegionID != id { index += 1 }
+        if index == values.len() { return .Err("no DERP region $id in the DERP map") }
+    } else {
+        let .Some(found) = cli_match_region(values, name) else {
+            cli_list_regions(mut values)
+            if name == "list" { return .Ok(CliRegion {}) }
+            return .Err("No region matched --region")
+        }
+        index = found
+    }
+    let selected = values[index]
+    if !c.embed_derp_map { return .Ok(CliRegion { id: selected.RegionID }) }
+    .Ok(CliRegion { regions: [cli_embed_region(selected, true)] })
+}
+
+priv fn cli_resolve(text: str, url: str) -> Option<str>
+        needs { http.Client, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random } {
+    let .Some(a) = read_address(text) else { return .None }
+    defer a.psk.zeroize()
+    let .Some(embedded) = unpack_regions(a.regions) else { return .None }
+    if !embedded.is_empty() || a.r#region == 0 { return .Some(text.clone()) }
+    let .Some(values) = map_fetch(url, a.r#region, false) else { return .None }
+    let selected = cli_embed_region(values[map_pick(values)], false)
+    let address = make_address(a.node, a.disco, a.psk, a.hybrid, 0, pack_regions([selected]))
+    if address.is_empty() || address.len() > 65536 { return .None }
+    .Some(address)
+}

@@ -1,6 +1,6 @@
 # Fibrin
 
-Fibrin is a standalone Blood port of the peer transport in
+Fibrin is a standalone Blood port of the command-line tools and peer transport in
 [Tailcat at 755f7077](https://github.com/tailscale/tailcat/tree/755f707760abe40c9f273aa3c11736d2c7ce9f3f).
 Two processes exchange a `tc…` address, meet over a DERP relay and try to
 establish a direct UDP path. Applications can open TCP streams and send UDP
@@ -71,13 +71,32 @@ build/fibrin --key=workstation forward "$addr" 0:8080
 A direct ping can time out when a relay is needed. Omit `--until-direct`
 to accept either path. Other supported commands include the following.
 
-- `socks ADDRESS` binds a loopback SOCKS5 listener for TCP CONNECT requests
-  to `server.tailcat`. Use remote hostname resolution in the SOCKS client.
+- `browse ADDRESS` forwards port 80 to a free loopback port and opens
+  the URL in the default browser. Use `forward --open-browser` for other ports.
+- `socks [ADDRESS] [COMMAND ...]` runs a loopback SOCKS5 proxy. With a command,
+  it sets `all_proxy` for that child and returns the child's exit status.
+  With an address, use `server.tailcat` to reach the server. With or without
+  a default server, compact addresses can be used as SOCKS hostnames.
+  Use SOCKS hostname resolution to keep these addresses out of local DNS.
+- `serve --allow=PUBLIC_KEY exit-node` lets the named client reach other
+  destinations over TCP or UDP. Use `forward ADDRESS 0:IP:PORT`, a SOCKS5
+  CONNECT or UDP ASSOCIATE request, or `ADDRESS IP:PORT`. An exit node can
+  reach private services on the server's network. Only grant it to trusted
+  clients. Ordinary port forwards do not enable exit routing.
 - `serve perf` and `perf --time=5s ADDRESS` test throughput on port 5201.
   TCP, UDP, reverse, bidirectional and JSON modes are available. Use
   `--via-derp` only with your own embedded relay.
 - `relay` starts a loopback DERP, STUN and map service. Its last output
   field is the map port for `--relay=127.0.0.1:MAP_PORT`.
+- `genkey --region=list` lists bootstrap regions. Select a numeric ID,
+  region code, city substring or comma-separated relay hostnames with
+  `--region`. Use `--fixed-region` to choose once and `--embed-derp-map`
+  to include relay details. `resolve ADDRESS` expands a compact address.
+  `printpub` shows the selected client public key. Use a saved key for a
+  stable value.
+- `serve --log` records peer admission and connection activity on stderr.
+  Logs can contain public keys, network addresses, services and durations.
+  `--qr` prints the same bearer address as a terminal QR code.
 - `serve --json` adds a JSON line with `listenAddr` on stdout.
   `TAILCAT_ADDR_FILE` writes the address to a new private file.
   `--full-address` embeds the relay information. Local relays always embed it
@@ -85,6 +104,68 @@ to accept either path. Other supported commands include the following.
 - `parse ADDRESS` displays decoded metadata including any pre-shared key.
   A dotted destination can also resolve a `tailcat=` TXT record. The
   resolver uses UDP and rejects truncated replies.
+
+## Run commands and transfer files
+
+SSH and SFTP v3 are implemented in Blood. To enable an SSH shell for a
+specific client and public key, use the following on the server.
+
+```sh
+build/fibrin serve --allow="$public_key" ssh --ssh-authorized-keys="$HOME/.ssh/authorized_keys"
+```
+
+Use plain public keys without authorized_keys options. Fibrin accepts
+comma-separated files, public key lines and `username@github` sources.
+GitHub sources require an HTTPS request at startup. The session runs as
+the server process owner. A username in the SSH request does not switch
+system accounts.
+
+```sh
+build/fibrin --key=workstation ssh -i "$HOME/.ssh/id_ed25519" "$addr" uname -s
+build/fibrin --key=workstation ssh "$addr"
+```
+
+Without a command, a local terminal requests a PTY. Without `-i`, the
+client can use a local SSH agent and default Ed25519 or ECDSA identities.
+For encrypted keys, load the identity into an agent. Direct identity
+files must be unencrypted OpenSSH Ed25519, P-256 or P-384 keys. DNS-named
+SSH destinations are probed with a fresh identity and no credentials.
+A successful anonymous login blocks the connection unless you explicitly
+choose `--skip-dns-safety-check`.
+
+Appending `-- /absolute/program arg` to an SSH server restricts it to that
+command and disables SFTP. `SSH_ORIGINAL_COMMAND` is untrusted input. Avoid
+evaluating it as shell code. The `no-auth-ssh` service skips SSH user
+authentication. Anyone admitted to that service can act as the server
+user within the command policy. For a byte stream without an SSH layer,
+`serve exec -- /absolute/program arg` starts one process per connection,
+with `TAILCAT_PEER_KEY`, `TAILCAT_REMOTE_ADDR` and `TAILCAT_LOCAL_ADDR`.
+
+A file-only service refuses command and shell requests. Choose one server
+mode, then use its address with the client commands below.
+
+```sh
+build/fibrin serve --allow="$public_key" --files=./share:ro
+build/fibrin serve --allow="$public_key" --files=./share:rw
+build/fibrin recv --allow="$public_key" ./inbox
+build/fibrin recv --allow="$public_key" --accept-dirs ./inbox
+```
+
+`serve files` shares the current directory read-only. `recv` uses flat
+write-only mode (`:wo`) with unique server-chosen names. `--accept-dirs`
+uses recursive write-only mode (`:wo+`). It allows creating and checking
+directories, which can reveal whether a name already exists. Keep inboxes
+separate from application code. A shell user already has the server
+account's filesystem permissions, even when SFTP is rooted in a share.
+
+```sh
+build/fibrin --key=workstation ls -l "$addr:"
+build/fibrin --key=workstation cp "$addr:report.txt" ./report.txt
+build/fibrin --key=workstation cp -rp ./photos "$addr:"
+```
+
+Use `readme` to display this manual offline. After editing this file,
+run `scripts/embed-readme` to update the embedded copy.
 
 ## Using the Blood package
 
@@ -133,11 +214,22 @@ bootstrap relay hostnames with normal TLS verification. Custom map failures
 do not fall back to the public map. The loopback test relay embeds a TLS
 leaf in the unused IPv6 field and its SHA-256 pin in `CertName`.
 
-This port covers the transport and a subset of the upstream CLI. It has
-no built-in SSH or SFTP, `cp`, `recv`, command execution or exit-node
-routing. Direct discovery uses IPv4. A failed relay connection requires
-reopening the network. Internet NAT combinations and long-running production
-loads still need testing.
+The CLI follows the pinned Tailcat release within the mandatory hybrid
+profile. The inner SSH layer uses Ed25519 host signatures, AES-128-GCM,
+and ML-KEM-768 with X25519 or X25519 alone. The outer tunnel always
+requires the hybrid handshake. Host identity comes from the invitation.
+For SSH through an exit node, the invitation authenticates the exit node
+and does not pin a separate SSH host beyond it.
+
+Fibrin handles one SSH session channel per connection. It does not read
+OpenSSH configuration files. The copy client refuses symlinks and needs
+a new target for same-server file copies. The SOCKS listener is restricted
+to loopback. Direct discovery uses IPv4. Region selection races STUN probes,
+tries bounded HTTPS latency checks when UDP is unavailable, then falls back
+to a random region. A lost external relay registration has a five-attempt,
+30-second retry budget. Certificate and authentication failures stop
+reconnection. Internet NAT combinations and long-running production loads
+still need testing.
 
 ## Verification
 
@@ -149,7 +241,8 @@ FIBRIN_TEST_ROTATION=1 python3 -E tests/sdk.py
 
 The native unit and protocol tests are Blood. The shell scripts automate
 the compiler. Python 3.9+ from the standard library drives external processes
-and echo sockets for the integration checks. The default suite uses private
+and echo sockets for the integration checks. The SSH tests generate temporary keys with `ssh-keygen` and start a disposable
+`ssh-agent`. The default suite uses private
 loopback relays. Optional checks accept an already installed hybrid-capable
 Tailcat binary and a trusted SSH destination running Apple silicon macOS.
 
@@ -158,7 +251,7 @@ scripts/check --stock /absolute/path/to/tailcat --mac user@host
 ```
 
 SSH carries the bootstrap relay between hosts. The test requires a direct
-UDP path and verifies the received bytes. The optional stock binary is used
+UDP path and checks the received bytes, a forced command and an SFTP listing. The optional stock binary is used
 only as a separate interoperability peer.
 
 The port retains the [Tailscale BSD notice](LICENSE.tailscale) and

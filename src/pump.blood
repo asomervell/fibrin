@@ -4,6 +4,7 @@ struct PumpListener {
     fd: std.os.Fd
     bound: std.sys.SocketAddr
     port: u16
+    target: Option<std.sys.SocketAddr>
 }
 
 struct PumpFlow {
@@ -38,14 +39,19 @@ fn Pump.close(move p: Pump) needs { std.sys.Net } {
 }
 
 priv fn pump_bind(mapping: Forward) -> PumpListener needs { std.sys.Net } fails { ProxyError } {
-    // An explicit remote IP requires a routed exit node. Never silently
-    // redirect a request for that IP to the server's loopback.
-    if !mapping.target.is_empty() || mapping.port == 0 || mapping.port > 65535 { fail .Invalid }
+    let target: Option<std.sys.SocketAddr> = .None
+    if mapping.target.is_empty() {
+        if mapping.port == 0 || mapping.port > 65535 { fail .Invalid }
+    } else {
+        let addr = std.sys.SocketAddr.parse(mapping.target) catch { _ => fail .Invalid }
+        if addr.port() == 0 || mapping.port != 0 { fail .Invalid }
+        target = .Some(addr)
+    }
     let addr = std.sys.SocketAddr.parse(mapping.listen) catch { _ => fail .Invalid }
     let fd = proxy_listen(mapping)?
     errdefer std.sys.Net.close_quiet(move fd)
     let port = std.sys.Net.local_port(fd) catch { _ => fail .Io }
-    PumpListener { fd, bound: addr.with_port(port), port: mapping.port.to_u16() }
+    PumpListener { fd, bound: addr.with_port(port), port: mapping.port.to_u16(), target }
 }
 
 fn pump_new(plan: ServeSet, forwards: Vec<Forward>) -> Pump
@@ -69,7 +75,11 @@ priv fn pump_accept(l: PumpListener, mut flows: Vec<PumpFlow>, mut streams: Stre
         let next = try proxy_accept(l.fd)
         let .Ok(conn) = move next else { return }
         let .Some(socket) = move conn else { return }
-        let .Some(id) = streams.dial(remote, .Tcp, l.port, now) else {
+        let handle = match l.target {
+            .Some(dst) => streams.dial_to(remote, .Tcp, dst, now)
+            .None => streams.dial(remote, .Tcp, l.port, now)
+        }
+        let .Some(id) = handle else {
             socket.close()
             return
         }
@@ -89,7 +99,7 @@ priv fn pump_abort(mut s: Streams, id: u64) {
     s.remove(id)
 }
 
-priv fn PumpFlow.exchange(mut f: PumpFlow, mut s: Streams, now: u64)
+fn PumpFlow.exchange(mut f: PumpFlow, mut s: Streams, now: u64)
         -> bool needs { std.sys.Net } fails { ProxyError } {
     if s.failed(f.id) { return false }
     let udp = f.socket.udp()
@@ -126,6 +136,16 @@ priv fn PumpFlow.exchange(mut f: PumpFlow, mut s: Streams, now: u64)
     !(s.closed(f.id) && !f.socket.pending() && (udp || f.output_eof))
 }
 
+priv fn pump_dial(plan: ServeSet, s: Streams, id: u64) -> Proxy
+        needs { std.sys.Net, std.sys.Dns } fails { ProxyError } {
+    let udp = s.protocol(id) is .Some(.Udp)
+    if s.destination(id) is .Some(dst) {
+        if !plan.services.contains("exit-node") { fail .Denied }
+        return proxy_connect(dst, udp)?
+    }
+    proxy_open(plan, s.port(id), udp)?
+}
+
 fn Pump.turn(mut p: Pump, mut streams: Streams, incoming: Vec<u64>, remote: [u8], now_ms: u64)
         needs { std.sys.Net, std.sys.Dns, std.sys.Random } fails { ProxyError } {
     if !remote.is_empty() && remote.len() != 32 { fail .Invalid }
@@ -139,8 +159,7 @@ fn Pump.turn(mut p: Pump, mut streams: Streams, incoming: Vec<u64>, remote: [u8]
             pump_abort(mut streams, id)
             continue
         }
-        let udp = streams.protocol(id) is .Some(.Udp)
-        let dial = try proxy_open(p.plan, streams.port(id), udp)
+        let dial = try pump_dial(p.plan, streams, id)
         let .Ok(socket) = move dial else {
             p.rejected += 1
             pump_abort(mut streams, id)

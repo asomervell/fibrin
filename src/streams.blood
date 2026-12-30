@@ -24,10 +24,26 @@ pub struct Streams {
     priv slots: Vec<StreamSlot>
     priv outbox: Vec<Outbound>
     priv next_id: u64
+    priv exit_node: bool = false
 }
 
 pub fn Streams.new(local_node: [u8]) -> Streams {
     .{ local: peer_ip(local_node), slots: [], outbox: [], next_id: 1 }
+}
+
+fn Streams.enable_exit(mut s: Streams) { s.exit_node = true }
+
+/// The non-local destination of a routed connection. Ordinary service
+/// sockets have no external destination, even on an exit node.
+pub fn Streams.destination(s: Streams, id: u64) -> Option<std.sys.SocketAddr> {
+    let .Some(i) = stream_get(s, id) else { return .None }
+    let slot = s.slots[i]
+    if slot.incoming {
+        if slot.flow.src == s.local { return .None }
+        return exit_addr(slot.flow.src, slot.flow.source)
+    }
+    if slot.flow.dst == peer_ip(slot.node) { return .None }
+    exit_addr(slot.flow.dst, slot.flow.target)
 }
 
 priv fn stream_get(s: Streams, id: u64) -> Option<u64> {
@@ -37,19 +53,20 @@ priv fn stream_get(s: Streams, id: u64) -> Option<u64> {
     .None
 }
 
-priv fn stream_tuple(s: Streams, node: [u8], proto: Protocol, local: u16, remote: u16) -> Option<u64> {
+priv fn stream_tuple(s: Streams, node: [u8], proto: Protocol, local: u16, remote: u16, src: [u8], dst: [u8]) -> Option<u64> {
     for i in 0..s.slots.len() {
         if s.slots[i].proto == proto && s.slots[i].flow.source == local &&
-           s.slots[i].flow.target == remote && std.slice.eq(s.slots[i].node, node) { return .Some(i) }
+           s.slots[i].flow.target == remote && std.slice.eq(s.slots[i].node, node) &&
+           std.slice.eq(s.slots[i].flow.src, src) && std.slice.eq(s.slots[i].flow.dst, dst) { return .Some(i) }
     }
     .None
 }
 
 priv fn stream_add(mut s: Streams, node: [u8], proto: Protocol, local: u16,
-                   remote: u16, isn: u32, incoming: bool) -> u64 {
+                   remote: u16, isn: u32, incoming: bool, src: [u8], dst: [u8]) -> u64 {
     let id = s.next_id
     s.next_id += 1
-    let flow = tcp_flow(s.local, peer_ip(node), local, remote, isn, !incoming)
+    let flow = tcp_flow(src, dst, local, remote, isn, !incoming)
     s.slots.push(StreamSlot { id: id, node: std.slice.to_vec(node), proto: proto,
                               incoming: incoming, flow: flow })
     id
@@ -66,15 +83,26 @@ priv fn stream_queue(mut s: Streams, i: u64, move frames: Vec<Vec<u8>>) {
 /// the SYN is acknowledged. Drain outgoing after dial and after every turn.
 pub fn Streams.dial(mut s: Streams, node: [u8], proto: Protocol, port: u16, now_ms: u64) -> Option<u64>
         needs { std.sys.Random } {
+    s.dial_ip(node, proto, peer_ip(node), port, now_ms)
+}
+
+/// Reach a literal endpoint through an authenticated exit node.
+pub fn Streams.dial_to(mut s: Streams, node: [u8], proto: Protocol, addr: std.sys.SocketAddr, now_ms: u64)
+        -> Option<u64> needs { std.sys.Random } {
+    s.dial_ip(node, proto, exit_ip(addr), addr.port(), now_ms)
+}
+
+priv fn Streams.dial_ip(mut s: Streams, node: [u8], proto: Protocol, dst: Vec<u8>, port: u16, now_ms: u64)
+        -> Option<u64> needs { std.sys.Random } {
     if node.len() != 32 || s.local.is_empty() || port == 0 || s.slots.len() >= 256 ||
        s.next_id == std.u64.MAX || s.outbox.len() >= 1024 { return .None }
     let .Ok(bytes) = try std.sys.Random.bytes(6) else { return .None }
     let start = std.bytes.load_u16_be(bytes, 0).to_u64()
     for n in 0..257 {
         let local = (49152 + ((start + n) % 16384)).to_u16()
-        if stream_tuple(s, node, proto, local, port) is .Some(_) { continue }
+        if stream_tuple(s, node, proto, local, port, s.local, dst) is .Some(_) { continue }
         let i = s.slots.len()
-        let id = stream_add(mut s, node, proto, local, port, std.bytes.load_u32_be(bytes, 2), false)
+        let id = stream_add(mut s, node, proto, local, port, std.bytes.load_u32_be(bytes, 2), false, s.local, dst)
         if proto == .Tcp {
             let frames = tcp_tick(mut s.slots[i].flow, now_ms)
             stream_queue(mut s, i, frames)
@@ -105,15 +133,18 @@ priv fn stream_deliver(mut s: Streams, i: u64, p: IpPacket, now: u64) {
 /// controls creation of incoming flows. Revoke removes existing flows.
 pub fn Streams.receive(mut s: Streams, node: [u8], p: IpPacket, allow: bool, now_ms: u64) -> Option<u64>
         needs { std.sys.Random } {
-    if node.len() != 32 || s.local.is_empty() || p.dst != s.local || p.src != peer_ip(node) ||
+    if node.len() != 32 || s.local.is_empty() || p.dst.len() != 16 || p.src.len() != 16 ||
        p.source == 0 || p.target == 0 { return .None }
     if p.protocol != 6 && p.protocol != 17 { return .None }
     if p.protocol == 17 && p.payload.len() > 1232 { return .None }
     let proto: Protocol = if p.protocol == 6 { .Tcp } else { .Udp }
-    if stream_tuple(s, node, proto, p.target, p.source) is .Some(i) {
+    if stream_tuple(s, node, proto, p.target, p.source, p.dst, p.src) is .Some(i) {
         stream_deliver(mut s, i, p, now_ms)
         return .None
     }
+    // Only replies on an exact existing tuple may claim arbitrary source
+    // addresses. A new flow must originate at the authenticated peer.
+    if p.src != peer_ip(node) || (p.dst != s.local && !s.exit_node) { return .None }
     if !allow || s.slots.len() >= 256 || s.next_id == std.u64.MAX ||
        (proto == .Tcp && ((p.flags & 23) != 2 || !p.payload.is_empty() || p.mss == 0)) {
         stream_refuse(mut s, node, p)
@@ -121,7 +152,7 @@ pub fn Streams.receive(mut s: Streams, node: [u8], p: IpPacket, allow: bool, now
     }
     let .Ok(bytes) = try std.sys.Random.bytes(4) else { return .None }
     let i = s.slots.len()
-    let id = stream_add(mut s, node, proto, p.target, p.source, std.bytes.load_u32_be(bytes, 0), true)
+    let id = stream_add(mut s, node, proto, p.target, p.source, std.bytes.load_u32_be(bytes, 0), true, p.dst, p.src)
     stream_deliver(mut s, i, p, now_ms)
     .Some(id)
 }
@@ -141,7 +172,7 @@ pub fn Streams.send(mut s: Streams, id: u64, data: [u8]) -> bool {
     let .Some(i) = stream_get(s, id) else { return false }
     if s.slots[i].proto == .Tcp { return tcp_push(mut s.slots[i].flow, data) }
     if s.slots[i].flow.closed || s.outbox.len() >= 1024 { return false }
-    let packet = udp_packet(s.local, s.slots[i].flow.dst, s.slots[i].flow.source, s.slots[i].flow.target, data)
+    let packet = udp_packet(s.slots[i].flow.src, s.slots[i].flow.dst, s.slots[i].flow.source, s.slots[i].flow.target, data)
     if packet.is_empty() { return false }
     s.outbox.push(Outbound { node: s.slots[i].node.clone(), data: packet })
     true

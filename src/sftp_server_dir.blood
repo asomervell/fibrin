@@ -1,0 +1,171 @@
+// Copyright (c) Tailscale Inc & contributors
+// SPDX-License-Identifier: BSD-3-Clause
+// Directory requests and drop-box metadata visibility from Tailcat 755f7077.
+namespace fibrin
+
+priv fn sf_stat(s: SftpServer, path: str, follow: bool) -> std.sys.CStat
+        needs { std.os.Libc } fails { SfError } {
+    let loc = sf_location(s, path, follow)?
+    defer loc.close()
+    loc.stat()?
+}
+
+priv fn SftpServer.visible(s: SftpServer, path: str, follow: bool) -> std.sys.CStat
+        needs { std.os.Libc } fails { SfError } {
+    if !s.dropbox { return sf_stat(s, path, follow)? }
+    if s.uploads.lookup(path) is .Some(u) {
+        let st = sf_stat(s, u.path, false) catch { _ => fail .Missing }
+        if !u.matches(st) { fail .Missing }
+        return st
+    }
+    if !s.nested && !path.is_empty() { fail .Missing }
+    let st = sf_stat(s, path, follow) catch { _ => fail .Missing }
+    if std.sys.stat_meta(st).kind != .Dir { fail .Missing }
+    st
+}
+
+fn SftpServer.info(s: SftpServer, kind: u8, id: u32, mut p: SfReader) -> Vec<u8>
+        needs { std.os.Libc } fails { SfError } {
+    let path = sf_path(s.cwd, p.text()?)?
+    p.end()?
+    let out = sf_packet(105, id)
+    sf_meta(mut out, s.visible(path, kind == 17)?)
+    out
+}
+
+priv fn sf_longname(name: str, st: std.sys.CStat) -> str {
+    let meta = std.sys.stat_meta(st)
+    let line = match meta.kind { .Dir => "d", .Symlink => "l", _ => "-" }
+    for i in 0..9 {
+        if (meta.mode.to_u64() & (1u64 << (8 - i))) == 0 { line.push("-") }
+        else { line.push(match i % 3 { 0 => "r", 1 => "w", _ => "x" }) }
+    }
+    let time = std.time.format_rfc3339(meta.modified)
+    "$line ${meta.nlink} ${std.sys.stat_uid(st)} ${std.sys.stat_gid(st)} ${meta.len} $time $name"
+}
+
+fn SftpServer.open_dir(mut s: SftpServer, id: u32, mut p: SfReader) -> Vec<u8>
+        needs { std.os.Libc } fails { SfError } {
+    if s.dropbox { fail .Denied }
+    let path = sf_path(s.cwd, p.text()?)?
+    p.end()?
+    let handle = s.new_handle()?
+    let loc = sf_location(s, path, true)?
+    defer loc.close()
+    let d = loc.parent.open_dir_at_nofollow(loc.leaf) catch { e => fail sf_error(e) }
+    defer std.os.DirFd.close_quiet(move d)
+    let meta: Vec<u8> = []
+    sf_meta(mut meta, d.fstatat(".", std.os.AT_SYMLINK_NOFOLLOW) catch { e => fail sf_error(e) })
+    let entries: Vec<Vec<u8>> = []
+    let names = d.list_dir() catch { e => fail sf_error(e) }
+    if names.len() > 65536 { fail .Failed }
+    let size: u64 = 0
+    for old in s.dirs { size += old.entries.len() }
+    if size + names.len() > 65536 { fail .Failed }
+    for item in names {
+        let .Ok(st) = try d.fstatat(item.name, std.os.AT_SYMLINK_NOFOLLOW) else { continue }
+        let entry: Vec<u8> = []
+        sf_add(mut entry, item.name)
+        sf_add(mut entry, sf_longname(item.name, st))
+        sf_meta(mut entry, st)
+        entries.push(entry)
+    }
+    s.dirs.push(SfDir { id: handle, meta, entries })
+    sf_handle(id, handle)
+}
+
+fn SftpServer.read_dir(mut s: SftpServer, id: u32, mut p: SfReader) -> Vec<u8> fails { SfError } {
+    let handle = p.handle()?
+    p.end()?
+    for i in 0..s.dirs.len() {
+        if s.dirs[i].id != handle { continue }
+        let start = s.dirs[i].pos
+        if start >= s.dirs[i].entries.len() { fail .Eof }
+        let end = std.num.min(start + 32, s.dirs[i].entries.len())
+        let out = sf_packet(104, id)
+        out.push_u32_be((end - start).to_u32())
+        for j in start..end { out.push_bytes(s.dirs[i].entries[j]) }
+        s.dirs[i].pos = end
+        return out
+    }
+    fail .Failed
+}
+
+priv fn SftpServer.set_info(s: SftpServer, path: str, a: SfAttrs)
+        needs { std.os.Libc, std.sys.Fs } fails { SfError } {
+    let actual = path.clone()
+    if s.dropbox {
+        let .Some(u) = s.uploads.lookup(path) else { fail .Denied }
+        actual = u.path
+    }
+    let loc = sf_location(s, actual, !s.dropbox)?
+    defer loc.close()
+    let kind = std.sys.stat_meta(loc.stat()?).kind
+    if kind != .File && kind != .Dir { fail .Denied }
+    let write = a.flags & 1 != 0
+    let flags = std.os.o_nofollow() | std.os.O_NONBLOCK | (if write { std.os.O_WRONLY } else { std.os.O_RDONLY })
+    let fd = loc.parent.open_at_bytes(loc.leaf, flags, 0) catch { e => fail sf_error(e) }
+    defer std.sys.Fs.close_quiet(move fd)
+    if s.dropbox {
+        let .Some(u) = s.uploads.lookup(path) else { fail .Denied }
+        let st = fd.fstat() catch { e => fail sf_error(e) }
+        if !u.matches(st) { fail .Denied }
+    }
+    sf_apply(fd, a, write)?
+}
+
+priv fn SftpServer.mkdir(mut s: SftpServer, path: str) needs { std.os.Libc } fails { SfError } {
+    if s.dropbox && (!s.nested || s.uploads.len() >= 16384) { fail .Denied }
+    let loc = sf_location(s, path, false)?
+    defer loc.close()
+    loc.parent.mkdir_at_bytes(loc.leaf, 493) catch { e => fail sf_error(e) }
+    if s.dropbox { s.own(path, path, loc.stat()?) }
+}
+
+fn SftpServer.modify(mut s: SftpServer, kind: u8, mut p: SfReader)
+        needs { std.os.Libc, std.sys.Fs } fails { SfError } {
+    if !s.writable && !s.dropbox { fail .Denied }
+    if kind == 20 { return s.make_symlink(mut p)? }
+    let path = sf_path(s.cwd, p.text()?)?
+    if kind == 9 { return s.set_info(path, p.attrs()?)? }
+    if path.is_empty() { fail .Denied }
+    if kind == 14 {
+        let _ = p.attrs()?
+        return s.mkdir(path)?
+    }
+    if s.dropbox { fail .Denied }
+    let loc = sf_location(s, path, false)?
+    defer loc.close()
+    if kind == 13 || kind == 15 {
+        p.end()?
+        let flags = if kind == 15 { std.os.AT_REMOVEDIR } else { 0 }
+        loc.parent.unlink_at(loc.leaf, flags) catch { e => fail sf_error(e) }
+        return
+    }
+    let target = sf_path(s.cwd, p.text()?)?
+    p.end()?
+    if target.is_empty() { fail .Denied }
+    let dest = sf_location(s, target, false)?
+    defer dest.close()
+    if kind == 18 {
+        loc.parent.rename_at_bytes(loc.leaf, dest.parent, dest.leaf) catch { e => fail sf_error(e) }
+    } else if kind == 201 {
+        if std.sys.stat_meta(loc.stat()?).kind != .File { fail .Denied }
+        loc.parent.link_at_bytes(loc.leaf, dest.parent, dest.leaf, 0) catch { e => fail sf_error(e) }
+    } else { fail .Unsupported }
+}
+
+// OpenSSH sends the link contents before its name. Relative link contents
+// are interpreted from the new link's parent, even in a shell home directory.
+priv fn SftpServer.make_symlink(s: SftpServer, mut p: SfReader)
+        needs { std.os.Libc } fails { SfError } {
+    if s.dropbox { fail .Denied }
+    let raw = p.text()?
+    let path = sf_path(s.cwd, p.text()?)?
+    p.end()?
+    if raw.is_empty() || path.is_empty() { fail .Denied }
+    let link = if s.system_root { raw.clone() } else { sf_path("", raw)? }
+    let dest = sf_location(s, path, false)?
+    defer dest.close()
+    std.os.symlinkat(if link.is_empty() { "." } else { link }, dest.parent, dest.leaf) catch { e => fail sf_error(e) }
+}

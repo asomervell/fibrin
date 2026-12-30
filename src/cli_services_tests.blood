@@ -1,0 +1,77 @@
+namespace fibrin
+
+test "command arguments after the boundary never become Fibrin flags" {
+    let .Some(c) = cli_args(["serve", "ssh", "--ssh-authorized-keys=alice.pub", "--", "sh", "-c", "echo ok", "--key=hidden"]) else { assert false
+        return }
+    assert c.key.is_empty() && c.argv.len() == 4 && c.argv[3] == "--key=hidden"
+    let .Some(plan) = parse_serve(c.spec) else { assert false
+        return }
+    let p = cli_policy(c, mut plan)?
+    assert p.require_key && p.shell && !plan.services.contains("exec")
+    let .Some(client) = cli_args(["ssh", "-p", "10.1.2.3", "-i", "/key", "andrew@host", "sh", "--help"]) else { assert false
+        return }
+    assert client.address == "host" && client.user == "andrew" && client.argv[1] == "--help"
+    assert client.destination == .Some(std.sys.SocketAddr.parse("10.1.2.3:22")?)
+    assert cli_args(["serve", "--"]) is .None
+}
+
+test "service permissions are explicit and incompatible options fail closed" {
+    for c in [Cli { spec: "ssh" }, Cli { spec: "exec" }, Cli { spec: "no-auth-ssh", authorized: "alice.pub" },
+              Cli { spec: "ssh,no-auth-ssh", authorized: "alice.pub" }, Cli { spec: "files", authorized: "alice.pub" },
+              Cli { spec: "files,no-auth-ssh", argv: ["cat"] }, Cli { spec: "/tmp/service", argv: ["cat"] }] {
+        let .Some(plan) = parse_serve(c.spec) else { assert false
+            return }
+        assert (try cli_policy(c, mut plan)) is .Err(.Invalid)
+    }
+    for opt in [":wo", ":wo+", ":ro", ":rw"] {
+        let .Some(plan) = parse_serve("") else { assert false
+            return }
+        let p = cli_policy(Cli { files: opt.clone() }, mut plan)?
+        assert p.root == "." && !p.shell && plan.services.contains("files")
+        assert (p.mode == .DepositTree) == (opt == ":wo+")
+        assert (p.mode == .Deposit) == (opt == ":wo")
+        assert (p.mode == .ReadWrite) == (opt == ":rw")
+    }
+    assert cli_args(["recv", "--files=dir"]) is .None
+    assert cli_args(["serve", "--accept-dirs"]) is .None
+    assert cli_args(["genkey", "--client", "--fixed-region=false"]) is .None
+}
+
+test "browse and receiver aliases, default-free socks and address targets" {
+    let .Some(web) = cli_args(["browse", "tcserver"]) else { assert false
+        return }
+    assert web.open_browser && web.command == "forward" && web.spec == "0:80"
+    let .Some(recv) = cli_args(["recv", "--accept-dirs", "inbox"]) else { assert false
+        return }
+    assert recv.command == "serve" && recv.files == "inbox:wo+"
+    let .Some(proxy) = cli_args(["socks", "curl", "-s", "http://host"]) else { assert false
+        return }
+    assert proxy.argv.len() == 3 && proxy.argv[0] == "curl" && proxy.address.is_empty()
+    let .Some(pipe) = cli_args(["tcserver", "[::1]:8181"]) else { assert false
+        return }
+    assert pipe.destination == .Some(std.sys.SocketAddr.parse("[::1]:8181")?)
+}
+
+test "refusal log limits repeated and distinct unauthenticated identities" {
+    let log = AccessLog {}
+    log.admission("key", true)
+    assert log.messages.is_empty()
+    log.enabled = true
+    for _ in 0..10 { log.admission("key", false) }
+    assert log.messages.len() == 1
+    for i in 0..2048 { log.admission("$i", false) }
+    assert log.messages.len() == 256
+}
+
+test "CLI accepts separate throughput values and handles help before path flags" {
+    let .Some(c) = cli_args(["perf", "--time", "2s", "--parallel", "2", "--reverse=true", "tcserver"]) else { assert false
+        return }
+    let .Some(p) = perf_args(c.perf) else { assert false
+        return }
+    assert p.params.duration == 2000000000 && p.params.streams == 2 && p.params.dir == "down"
+    for name in ["ls", "cp", "serve", "ssh", "socks", "genkey", "perf"] {
+        let .Some(help) = cli_args([name.clone(), "-h"]) else { assert false
+            return }
+        assert help.command == "help"
+    }
+}

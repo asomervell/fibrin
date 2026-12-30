@@ -8,22 +8,44 @@ priv fn cli_help() -> str {
 fibrin — hybrid ML-KEM-768 WireGuard connections
 
   fibrin [--key=new]                       receive one stream on stdout
-  fibrin [--key=name] ADDRESS [PORT]       pipe a stream (port 1 by default)
-  fibrin serve [--allow=PUBLIC_KEY,...] [--full-address] [--json] [PORT,...]
-  fibrin forward [--bind=127.0.0.1] ADDRESS [LOCAL:]PORT
+  fibrin [--key=name] ADDRESS [PORT|IP:PORT]       pipe a stream (port 1 by default)
+  fibrin serve [--allow=PUBLIC_KEY,...] [--full-address] [--json] [--qr] [--log]
+               [--hybrid] [--psk=false]
+               [PORT,SERVICE,...] [-- COMMAND [ARG...]]
+  fibrin serve ssh --ssh-authorized-keys=FILE
+  fibrin ssh [-p PORT] [-i IDENTITY] [--skip-dns-safety-check] [USER@]ADDRESS [COMMAND [ARG...]]
+  fibrin serve files [--files=DIR[:ro|:rw|:wo|:wo+]]
+  fibrin recv [--accept-dirs] [DIRECTORY]
+  fibrin cp [-r] [-p] [-P PORT] [-i IDENTITY] SOURCE... TARGET
+  fibrin ls [-l] ADDRESS[:PATH]
+  fibrin forward [--bind=127.0.0.1] [--open-browser] ADDRESS [LOCAL:]PORT
   fibrin ping [--until-direct] [--timeout=10s] ADDRESS
-  fibrin socks [--listen=127.0.0.1:0] ADDRESS
+  fibrin socks [--listen=127.0.0.1:0] [ADDRESS] [COMMAND [ARG...]]
+  fibrin browse ADDRESS
   fibrin serve perf
   fibrin perf [--time=10s] [--udp] [--reverse|--bidir] [--json] ADDRESS
+              [--interval=1s] [--length=N] [--parallel=N] [--bitrate=RATE]
+              [--bytes=N] [--via-derp]
   fibrin relay [PORT]
   fibrin parse ADDRESS
-  fibrin genkey --key=<name> [--client] [--force] [--region=auto|ID]
+  fibrin resolve ADDRESS                   embed relay details for offline use
+  fibrin [--key=NAME] printpub             show the active client public key
+  fibrin genkey --key=NAME [--client] [--force]
+  fibrin genkey --key=NAME [--fixed-region | --region=auto|ID|CODE|NAME|HOST,...]
+                [--embed-derp-map] [--psk=false]
+  fibrin genkey --region=list
   fibrin genkey --list
-  fibrin genkey --delete --key=<name>
+  fibrin genkey --delete --key=NAME
+  fibrin readme
+  fibrin version
+
+Services include perf, files, exec, ssh, no-auth-ssh and exit-node.
+Use exec and no-auth-ssh only with trusted clients. An address or QR code
+can grant access to your commands and files. Use ADDRESS:PATH for remote files.
 
 Use --derpmap-url=none for a disposable loopback relay. For a running
 local relay, use --relay=127.0.0.1:MAP_PORT. Use --advertise=IP for direct UDP.
-Use --udp for datagrams. Hybrid key exchange is mandatory.
+Use --verbose for diagnostics and --udp for datagrams. Hybrid key exchange is mandatory.
 A server address normally includes a pre-shared key. Keep it and parse output
 private. Restrict clients with --allow before sharing a service.
 """
@@ -66,6 +88,7 @@ priv fn cli_list() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     let .Ok(exists) = try std.sys.Fs.exists(dir) else { return cli_error("Cannot inspect key directory") }
     if !exists { return 0 }
     let .Ok(entries) = try std.sys.Fs.list(dir) else { return cli_error("Cannot list key directory") }
+    entries.sort_by { a, b => std.text.cmp(a.name, b.name) }
     for entry in entries {
         if entry.kind != .File { continue }
         if (try std.text.strip_suffix(entry.name, ".private.json")) is .Ok(name) {
@@ -75,42 +98,95 @@ priv fn cli_list() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     0
 }
 
-priv fn cli_genkey(c: Cli) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Random } {
+priv fn cli_printpub(c: Cli) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    let .Some(id) = cli_identity(c) else { return cli_error("Cannot load client key") }
+    defer id.psk.zeroize()
+    defer std.crypto.Wipe.wipe_in_place(mut id.private_key)
+    let public = std.crypto.x25519_public(id.private_key)
+    cli_emit("nodekey:${std.enc.hex_32(public)}")
+}
+
+priv fn cli_write_key(c: Cli, path: str, selected: CliRegion) -> u8
+        needs { std.sys.Stdio, std.sys.Fs, std.sys.Random } {
+    let .Some(saved) = cli_generate(c) else { return cli_error("Cannot generate key") }
+    defer std.text.zeroize(mut saved.Private)
+    defer std.text.zeroize(mut saved.Public.PresharedKey)
+    saved.Public.RegionID = selected.id
+    saved.Public.Region = selected.regions.clone()
+    let text = std.json.encode(saved)
+    defer std.text.zeroize(mut text)
+    let output = saved.Public.ServerPublic.clone()
+    defer std.text.zeroize(mut output)
+    if !c.client {
+        let .Some(id) = cli_decode_key(text, c) else { return cli_error("Cannot read generated key") }
+        defer id.psk.zeroize()
+        defer std.crypto.Wipe.wipe_in_place(mut id.private_key)
+        let node = std.crypto.x25519_public(id.private_key)
+        let disco = std.crypto.x25519_public(disco_private(id.private_key))
+        output = make_address(node, disco, id.psk, true, id.region_id, pack_regions(id.regions))
+    }
+    if output.is_empty() || output.len() > 65536 || text.len() > 131072 { return cli_error("Invalid or oversized key") }
+    if !cli_save(path, text, c.force) { return cli_error("Cannot create private key. Use --force to replace an existing key.") }
+    cli_emit(output)
+}
+
+priv fn cli_genkey(c: Cli, url: str) -> u8
+        needs { http.Client, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Env, std.sys.Fs } {
     if c.list_keys { return cli_list() }
-    if c.key.is_empty() {
+    if c.key.is_empty() && (c.r#region != "list" || c.delete_key) {
         return cli_error("genkey requires --key=<name>. Use \"default\" for serving or \"client-default\" for connecting.")
     }
-    let .Some(path) = cli_key_path(c.key) else { return cli_error("Invalid key location") }
     if c.delete_key {
         if c.key.contains("/") { return cli_error("Delete requires a saved key name") }
+        let .Some(path) = cli_key_path(c.key) else { return cli_error("Invalid key location") }
         if (try std.sys.Fs.remove(path)) is .Err(_) { return cli_error("Cannot remove saved key") }
         return 0
     }
+    if c.r#region != "list" && !c.force {
+        let .Some(path) = cli_key_path(c.key) else { return cli_error("Invalid key location") }
+        let .Ok(exists) = try std.sys.Fs.exists(path) else { return cli_error("Cannot inspect key location") }
+        if exists { return cli_error("Private key already exists. Use --force to replace an existing key.") }
+    }
+    let selected = match cli_select_region(c, url) {
+        .Ok(value) => value,
+        .Err(reason) => return cli_error(reason),
+    }
+    if c.r#region == "list" { return 0 }
+    let .Some(path) = cli_key_path(c.key) else { return cli_error("Invalid key location") }
     if !c.key.contains("/") {
         let .Some(dir) = cli_key_dir() else { return cli_error("Cannot determine key directory") }
         if (try std.sys.Fs.make_dir_all(dir)) is .Err(_) { return cli_error("Cannot create key directory") }
     }
-    let .Some(saved) = cli_generate(c) else { return cli_error("Cannot generate key") }
-    defer std.text.zeroize(mut saved.Private)
-    defer std.text.zeroize(mut saved.Public.PresharedKey)
-    let text = std.json.encode(saved)
-    defer std.text.zeroize(mut text)
-    if !cli_save(path, text, c.force) { return cli_error("Cannot create private key. Use --force to replace an existing key.") }
-    if c.client { return cli_emit(saved.Public.ServerPublic) }
-    let .Some(id) = cli_decode_key(text, c) else { return cli_error("Cannot read generated key") }
-    defer id.psk.zeroize()
-    defer std.crypto.Wipe.wipe_in_place(mut id.private_key)
-    let node = std.crypto.x25519_public(id.private_key)
-    let disco = std.crypto.x25519_public(disco_private(id.private_key))
-    cli_emit(make_address(node, disco, id.psk, true, id.region_id, []))
+    cli_write_key(c, path, selected)
 }
 
-fn cli_builtin(c: Cli) -> Option<u8> needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Random } {
+priv fn cli_map_command(c: Cli) -> u8
+        needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns,
+                std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+    let url = if c.derpmap_url.is_empty() { std.sys.Env.var("TAILCAT_DERPMAP_URL") ?? "" } else { c.derpmap_url.clone() }
+    let local = map_local(url)
+    let policy = http.ClientFetchConfig { allow_http: local, allow_private_ips: local }
+    provide { http.DnsLookup, http.ClientFetch(policy) } {
+        if c.command == "genkey" { return cli_genkey(c, url) }
+        let .Some(address) = cli_resolve(c.address, url) else { return cli_error("Cannot resolve Tailcat address and DERP region") }
+        defer std.text.zeroize(mut address)
+        return cli_emit(address)
+    }
+}
+
+fn cli_builtin(c: Cli) -> Option<u8>
+        needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns,
+                std.sys.Stdio, std.sys.Env, std.sys.Fs } {
     if !c.hybrid { return .Some(cli_error("Fibrin requires hybrid ML-KEM-768")) }
     match c.command {
         "help" => .Some(cli_emit(cli_help())),
         "version" => .Some(cli_emit("fibrin 0.2.0 (Tailcat 755f7077, hybrid ML-KEM-768)")),
-        "genkey" => .Some(cli_genkey(c)),
+        "genkey" | "resolve" => .Some(cli_map_command(c)),
+        "printpub" => .Some(cli_printpub(c)),
+        "readme" => {
+            if (try std.sys.Stdio.write_out(CLI_README)) is .Err(_) { return .Some(1) }
+            .Some(0)
+        },
         "parse" => {
             let .Some(json) = cli_parse(c.address) else { return .Some(cli_error("Invalid Tailcat address")) }
             .Some(cli_emit(json))

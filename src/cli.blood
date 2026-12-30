@@ -24,6 +24,23 @@ struct Cli {
     advertise: str = ""
     udp: bool = false
     derpmap_url: str = ""
+    r#region: str = ""
+    embed_derp_map: bool = false
+    fixed_region: bool = false
+    verbose: bool = false
+    log: bool = false
+    qr: bool = false
+    open_browser: bool = false
+    skip_dns: bool = false
+    via_dns: bool = false
+    accept_dirs: bool = false
+    files: str = ""
+    authorized: str = ""
+    user: str = ""
+    identity: str = ""
+    target: str = ""
+    destination: Option<std.sys.SocketAddr> = .None
+    argv: Vec<str> = []
     region_id: i64 = -1
     client: bool = false
     force: bool = false
@@ -79,13 +96,11 @@ priv fn cli_string_flag(mut c: Cli, name: str, value: str) -> bool {
             if host != std.sys.SocketAddr.localhost(host.port()) || host.port() == 0 { return false }
             c.relay = host.text()
         },
-        "--region" => {
-            if value == "auto" { c.region_id = -1 }
-            else {
-                let .Some(n) = serve_port(value) else { return false }
-                c.region_id = n.to_i64()
-            }
-        },
+        "--region" => c.r#region = value.clone(),
+        "--files" => c.files = value.clone(),
+        "--ssh-authorized-keys" => c.authorized = value.clone(),
+        "-i" => c.identity = value.clone(),
+        "-p" => c.target = value.clone(),
         _ => return false,
     }
     true
@@ -95,6 +110,14 @@ priv fn cli_bool_flag(mut c: Cli, name: str, value: str) -> bool {
     let enabled = value == "true" || value == "1"
     if !enabled && value != "false" && value != "0" { return false }
     match name {
+        "--qr" => c.qr = enabled,
+        "--verbose" => c.verbose = enabled,
+        "--log" => c.log = enabled,
+        "--accept-dirs" => c.accept_dirs = enabled,
+        "--open-browser" => c.open_browser = enabled,
+        "--skip-dns-safety-check" => c.skip_dns = enabled,
+        "--fixed-region" => c.fixed_region = enabled,
+        "--embed-derp-map" => c.embed_derp_map = enabled,
         "--json" => c.json = enabled,
         "--full-address" => c.full_address = enabled,
         "--client" => c.client = enabled,
@@ -121,6 +144,31 @@ priv fn cli_command(mut c: Cli, pos: Vec<str>) -> bool {
         "serve" => {
             if pos.len() > 1 { c.spec = std.text.join(pos.slice(1, pos.len()), ",") }
         },
+        "recv" => {
+            if pos.len() > 2 || !c.files.is_empty() || !c.argv.is_empty() { return false }
+            let dir = if pos.len() == 2 { pos[1].clone() } else { "." }
+            c.files = if c.accept_dirs { "$dir:wo+" } else { "$dir:wo" }
+            c.command = "serve"
+        },
+        "ssh" => {
+            if pos.len() != 2 { return false }
+            c.address = pos[1].clone()
+            if !cli_target(mut c, if c.target.is_empty() { "22" } else { c.target.clone() }) { return false }
+        },
+        "cp" | "ls" => {
+            c.argv = pos.slice(1, pos.len())
+            let .Some(host) = copy_address(c.command, c.argv) else { return false }
+            c.address = host
+            c.identity = copy_identity(c.command, c.argv) ?? ""
+            if !cli_target(mut c, copy_port(c.command, c.argv) ?? "22") { return false }
+        },
+        "browse" => {
+            if pos.len() != 2 { return false }
+            c.command = "forward"
+            c.spec = "0:80"
+            c.address = pos[1].clone()
+            c.open_browser = true
+        },
         "pipe" => return false,
         "relay" => {
             if pos.len() > 2 { return false }
@@ -131,15 +179,17 @@ priv fn cli_command(mut c: Cli, pos: Vec<str>) -> bool {
             }
         },
         "help" => return pos.len() <= 2,
-        "version" | "genkey" => return pos.len() == 1,
+        "version" | "genkey" | "printpub" | "readme" => return pos.len() == 1,
         "forward" => {
             if pos.len() < 3 { return false }
             c.address = pos[1].clone()
             c.spec = std.text.join(pos.slice(2, pos.len()), ",")
         },
         "socks" => {
-            if pos.len() != 2 { return false }
-            c.address = pos[1].clone()
+            if pos.len() > 1 {
+                if pos[1].starts_with("tc") || pos[1].contains(".") && !pos[1].contains("/") { c.address = pos[1].clone() }
+                else if (try c.argv.insert(0, pos[1].clone())) is .Err(_) { return false }
+            }
             c.port = 0
             if !c.listen.is_empty() {
                 if fwd_decimal(c.listen, 65535) is .Some(port) { c.port = port.to_u16() }
@@ -149,7 +199,7 @@ priv fn cli_command(mut c: Cli, pos: Vec<str>) -> bool {
                 } else { c.bind = c.listen.clone() }
             }
         },
-        "ping" | "parse" | "perf" => {
+        "ping" | "parse" | "perf" | "resolve" => {
             if pos.len() != 2 { return false }
             c.address = pos[1].clone()
         },
@@ -158,12 +208,25 @@ priv fn cli_command(mut c: Cli, pos: Vec<str>) -> bool {
             c.command = "pipe"
             c.address = pos[0].clone()
             if pos.len() > 1 {
-                let .Some(port) = serve_port(pos[1]) else { return false }
-                c.port = port.to_u16()
+                if !cli_target(mut c, pos[1]) { return false }
             }
         },
     }
     true
+}
+
+priv fn cli_target(mut c: Cli, value: str) -> bool {
+    if serve_port(value) is .Some(port) { c.port = port.to_u16()
+        return true }
+    if (try std.sys.SocketAddr.parse(value)) is .Ok(addr) && addr.port() != 0 {
+        c.destination = .Some(addr)
+        return true
+    }
+    if c.command != "pipe" && (try std.sys.SocketAddr.parse_ip(value, 22)) is .Ok(ip) {
+        c.destination = .Some(ip)
+        return true
+    }
+    false
 }
 
 fn cli_args(args: Vec<str>) -> Option<Cli> {
@@ -174,7 +237,24 @@ fn cli_args(args: Vec<str>) -> Option<Cli> {
     while i < args.len() {
         let arg = args[i]
         i += 1
+        if pos.len() >= 2 && (pos[0] == "ssh" || pos[0] == "socks") {
+            c.argv = args.slice(i - 1, args.len())
+            break
+        }
         if arg == "-h" || arg == "--help" { return .Some(Cli { command: "help" }) }
+        if !pos.is_empty() && (pos[0] == "cp" || pos[0] == "ls") && arg == "--" {
+            for j in (i - 1)..args.len() { pos.push(args[j].clone()) }
+            break
+        }
+        if !pos.is_empty() && (pos[0] == "cp" || pos[0] == "ls") && arg.starts_with("-") && !arg.starts_with("--") {
+            pos.push(arg.clone())
+            continue
+        }
+        if arg == "--" {
+            if i >= args.len() || !pos.is_empty() && pos[0] != "serve" && pos[0] != "socks" { return .None }
+            c.argv = args.slice(i, args.len())
+            break
+        }
         if arg == "--version" { return .Some(Cli { command: "version" }) }
         if arg.is_empty() || arg.len() > 65536 { return .None }
         if !arg.starts_with("-") {
@@ -188,19 +268,40 @@ fn cli_args(args: Vec<str>) -> Option<Cli> {
         if name == "--via-derp" || name == "--reverse" || name == "--bidir" ||
            name == "--interval" || name == "--length" || name == "--parallel" || name == "--time" ||
            name == "--bitrate" || name == "--bytes" {
-            c.perf.push(arg.clone())
+            if name == "--via-derp" || name == "--reverse" || name == "--bidir" {
+                if flag == "true" || flag == "1" { c.perf.push(name.clone()) }
+                else if flag != "false" && flag != "0" { return .None }
+            } else if parts.len() == 2 { c.perf.push(arg.clone()) }
+            else {
+                if i >= args.len() { return .None }
+                c.perf.push("$name=${args[i]}")
+                i += 1
+            }
             continue
         }
         if cli_bool_flag(mut c, name, flag) { continue }
         if parts.len() == 2 {
             if !cli_string_flag(mut c, name, flag) { return .None }
         } else {
-            if i == args.len() || args[i].starts_with("-") { return .None }
+            if i == args.len() || args[i].starts_with("-") && !(name == "--region" && args[i] == "-1") { return .None }
             if !cli_string_flag(mut c, name, args[i]) { return .None }
             i += 1
         }
     }
+    if c.accept_dirs && (pos.is_empty() || pos[0] != "recv") { return .None }
     if !cli_command(mut c, pos) { return .None }
+    if c.command == "ssh" || c.command == "ls" || c.command == "cp" {
+        if (try std.text.split_once(c.address, "@")) is .Ok(pair) {
+            if pair.before.is_empty() || pair.after.is_empty() { return .None }
+            c.user = pair.before.clone()
+            c.address = pair.after.clone()
+        }
+    } else if !c.target.is_empty() || !c.identity.is_empty() || c.skip_dns { return .None }
+    if c.command != "serve" && (!c.files.is_empty() || !c.authorized.is_empty() || c.log || c.qr) { return .None }
+    if c.command != "forward" && c.open_browser { return .None }
+    if c.fixed_region && seen.contains("--region") { return .None }
+    if c.embed_derp_map && (c.r#region == "auto" || c.r#region.contains(".")) { return .None }
+    if (c.command != "genkey" || c.client) && (seen.contains("--fixed-region") || seen.contains("--embed-derp-map")) { return .None }
     if c.command != "socks" && !c.listen.is_empty() { return .None }
     if !c.relay.is_empty() {
         if !c.derpmap_url.is_empty() { return .None }
