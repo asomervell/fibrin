@@ -147,7 +147,7 @@ priv fn ssh_connect(config: Config, c: Cli) -> SshIo
 
 priv fn ssh_client(config: Config, c: Cli) -> u8
         needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns,
-                std.sys.Tty, std.sys.Env, std.sys.Stdio, std.sys.Fs } fails { Error } {
+                std.sys.Tty, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.os.Libc } fails { Error } {
     let user = if c.user.is_empty() { std.sys.Env.var("USER") ?? "user" } else { c.user.clone() }
     if c.command == "ssh" && c.via_dns && !c.skip_dns {
         let .Some(temp) = cli_identity(Cli { key: "new", psk: false }) else { fail .Invalid }

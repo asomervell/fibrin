@@ -139,7 +139,7 @@ priv fn SshIo.request(mut io: SshIo, msg: Vec<u8>)
 }
 
 fn SshIo.session(mut io: SshIo, subsystem: bool, command: str)
-        needs { std.sys.Tty, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Random } fails { Error } {
+        needs { std.os.Libc, std.sys.Tty, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Random } fails { Error } {
     let open = ssh_named(90, "session")
     ssh_window(mut open)
     io.wire.send(open)?
@@ -207,7 +207,7 @@ fn SshIo.finish(mut io: SshIo) needs { std.sys.Net, std.sys.Clock, std.sys.Rando
 }
 
 fn SshIo.interactive(mut io: SshIo) -> u8
-        needs { std.sys.Tty, std.sys.Poll, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Random } fails { Error } {
+        needs { std.os.Libc, std.sys.Tty, std.sys.Poll, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Random } fails { Error } {
     let stdin = std.os.from_raw(0)
     defer { let _ = std.os.into_raw(move stdin) }
     if io.terminal.is_none() { return io.pump(stdin)? }

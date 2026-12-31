@@ -1,7 +1,7 @@
 namespace fibrin
 
 // Query stdin directly. A redirected pipe or file must keep its byte stream.
-fn ssh_has_tty() -> bool needs { std.sys.Tty } {
+fn ssh_has_tty() -> bool needs { std.os.Libc, std.sys.Tty } {
     let stdin = std.os.from_raw(0)
     defer { let _ = std.os.into_raw(move stdin) }
     (try std.sys.Tty.winsize(stdin)) is .Ok(_)

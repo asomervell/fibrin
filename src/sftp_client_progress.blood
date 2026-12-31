@@ -1,6 +1,6 @@
 namespace fibrin
 
-fn sc_terminal() -> bool needs { std.sys.Tty } {
+fn sc_terminal() -> bool needs { std.os.Libc, std.sys.Tty } {
     let stderr = std.os.from_raw(2)
     defer { let _ = std.os.into_raw(move stderr) }
     (try std.sys.Tty.winsize(stderr)) is .Ok(_)

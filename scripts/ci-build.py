@@ -24,9 +24,9 @@ def main(target, expected):
     ext = 'zip' if windows else 'tar.gz'
     tools = Path(os.environ['RUNNER_TEMP']) / 'blood'
     tools.mkdir()
-    filename = f'blood-0.0.28-{target}.{ext}'
+    filename = f'blood-0.0.29-{target}.{ext}'
     archive = tools / filename
-    url = f'https://github.com/anomalyco/blood/releases/download/v0.0.28/{filename}'
+    url = f'https://github.com/anomalyco/blood/releases/download/v0.0.29/{filename}'
     run('curl', '-fsSL', '--retry', '3', '-o', archive, url)
     if hashlib.sha256(archive.read_bytes()).hexdigest() != expected:
         raise RuntimeError('compiler checksum mismatch')

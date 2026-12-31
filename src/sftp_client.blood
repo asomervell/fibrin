@@ -94,7 +94,7 @@ priv fn sc_tree(mut c: ScClient, mut io: SshIo, from: ScPath, dest: ScPath, cfg:
 }
 
 fn copy_run(mut io: SshIo, command: str, args: Vec<str>)
-        needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Tty } fails { Error } {
+        needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Tty } fails { Error } {
     let .Some(cfg) = sc_args(command, args) else { fail .Invalid }
     sc_init(mut io)?
     if command == "ls" { return sc_list(mut io, cfg)? }

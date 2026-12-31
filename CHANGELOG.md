@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.4.1](https://github.com/asomervell/fibrin/releases/tag/v0.4.1) · 2026-12-31
+
+- Upgraded the compiler, runtime and locked Blood packages to 0.0.29.
+- Declared the libc access required for SSH and SFTP terminal handling.
+
 ## [0.4.0](https://github.com/asomervell/fibrin/releases/tag/v0.4.0) · 2026-12-30
 
 - Upgraded the compiler, runtime and locked Blood packages to 0.0.28.
