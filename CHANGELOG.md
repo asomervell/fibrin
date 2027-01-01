@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.4.2](https://github.com/asomervell/fibrin/releases/tag/v0.4.2) · 2026-12-31
+
+- Upgraded the compiler, runtime and locked Blood packages to 0.0.30.
+- ARM64 builds now require Apple Clang 17+ or upstream Clang 18+.
+
 ## [0.4.1](https://github.com/asomervell/fibrin/releases/tag/v0.4.1) · 2026-12-31
 
 - Upgraded the compiler, runtime and locked Blood packages to 0.0.29.

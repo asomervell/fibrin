@@ -10,18 +10,18 @@ exchange. Identity authentication still uses classical keys. The cryptography
 and network stack have not been independently audited. Use test data and
 keep Fibrin out of production. See the [security policy](SECURITY.md).
 
-## Download Fibrin 0.4.1
+## Download Fibrin 0.4.2
 
-Choose an archive for each computer. The [prerelease](https://github.com/asomervell/fibrin/releases/tag/v0.4.1)
-includes [SHA256SUMS](https://github.com/asomervell/fibrin/releases/download/v0.4.1/SHA256SUMS)
+Choose an archive for each computer. The [prerelease](https://github.com/asomervell/fibrin/releases/tag/v0.4.2)
+includes [SHA256SUMS](https://github.com/asomervell/fibrin/releases/download/v0.4.2/SHA256SUMS)
 and a standalone executable in each archive.
 
 | Platform | Download | Requirements |
 | --- | --- | --- |
-| macOS on Apple silicon | [fibrin-macos-arm64.tar.gz](https://github.com/asomervell/fibrin/releases/download/v0.4.1/fibrin-macos-arm64.tar.gz) | macOS 15 or newer, Developer ID signed and notarized |
-| Linux x86-64 | [fibrin-linux-x86_64.tar.gz](https://github.com/asomervell/fibrin/releases/download/v0.4.1/fibrin-linux-x86_64.tar.gz) | glibc 2.34 or newer |
-| Linux ARM64 | [fibrin-linux-arm64.tar.gz](https://github.com/asomervell/fibrin/releases/download/v0.4.1/fibrin-linux-arm64.tar.gz) | glibc 2.34 or newer |
-| Windows x64 | [fibrin-windows-x86_64.zip](https://github.com/asomervell/fibrin/releases/download/v0.4.1/fibrin-windows-x86_64.zip) | [Visual C++ x64 runtime](https://aka.ms/vs/17/release/vc_redist.x64.exe), unsigned executable |
+| macOS on Apple silicon | [fibrin-macos-arm64.tar.gz](https://github.com/asomervell/fibrin/releases/download/v0.4.2/fibrin-macos-arm64.tar.gz) | macOS 15 or newer, Developer ID signed and notarized |
+| Linux x86-64 | [fibrin-linux-x86_64.tar.gz](https://github.com/asomervell/fibrin/releases/download/v0.4.2/fibrin-linux-x86_64.tar.gz) | glibc 2.34 or newer |
+| Linux ARM64 | [fibrin-linux-arm64.tar.gz](https://github.com/asomervell/fibrin/releases/download/v0.4.2/fibrin-linux-arm64.tar.gz) | glibc 2.34 or newer |
+| Windows x64 | [fibrin-windows-x86_64.zip](https://github.com/asomervell/fibrin/releases/download/v0.4.2/fibrin-windows-x86_64.zip) | [Visual C++ x64 runtime](https://aka.ms/vs/17/release/vc_redist.x64.exe), unsigned executable |
 
 ### macOS and Linux
 
@@ -30,7 +30,7 @@ for your processor from the table above.
 
 ```sh
 file=fibrin-macos-arm64.tar.gz
-base=https://github.com/asomervell/fibrin/releases/download/v0.4.1
+base=https://github.com/asomervell/fibrin/releases/download/v0.4.2
 curl -fLO "$base/$file" &&
 curl -fLO "$base/SHA256SUMS" &&
 grep -F "  $file" SHA256SUMS | shasum -a 256 -c - &&
@@ -104,7 +104,7 @@ explicit server allowlist.
 
 ## Build from source
 
-Install [Blood 0.0.29](https://github.com/anomalyco/blood/releases/tag/v0.0.29)
+Install [Blood 0.0.30](https://github.com/anomalyco/blood/releases/tag/v0.0.30)
 and your platform's native build tools. The workspace pins the compiler and
 `package.lock` pins the packages. On macOS, run these commands from the
 repository root. For Linux and Windows, see [Contributing](CONTRIBUTING.md).

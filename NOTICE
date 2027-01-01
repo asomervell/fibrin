@@ -21,7 +21,7 @@ MIT License, see licenses/WireGuard.txt.
 https://github.com/tailscale/wireguard-go/tree/fa9c992be7d8
 
 The distributed executable includes the Blood runtime, standard library
-and packages from Blood v0.0.29. Copyright (c) 2026 Anomaly.
+and packages from Blood v0.0.30. Copyright (c) 2026 Anomaly.
 See licenses/blood/LICENSE, licenses/blood/THIRD-PARTY-NOTICES.md and
 licenses/blood/UNICODE-LICENSE.txt.
-https://github.com/anomalyco/blood/tree/v0.0.29
+https://github.com/anomalyco/blood/tree/v0.0.30

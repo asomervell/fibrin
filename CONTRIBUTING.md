@@ -7,12 +7,12 @@ first. Follow the [security policy](SECURITY.md) for sensitive reports.
 ## Local development
 
 For the full integration suite use an Apple silicon Mac with Command Line
-Tools, Python 3.9 or later, OpenSSH tools and [Blood 0.0.29](https://github.com/anomalyco/blood/releases/tag/v0.0.29).
+Tools (Apple Clang 17+), Python 3.9 or later, OpenSSH tools and [Blood 0.0.30](https://github.com/anomalyco/blood/releases/tag/v0.0.30).
 Set `BLOOD` to the absolute path of the compiler if needed. The first
 build downloads packages and verifies them against the lockfile. Use
 `scripts/build` before running individual frozen checks with a new cache.
 
-On Linux, install Clang and `shasum`, run `scripts/build` and then run
+On Linux, install Clang (18+ on ARM64, 16+ on x86-64) and `shasum`, run `scripts/build` and then run
 `blood --frozen test --engine native`. On Windows x64, install Clang 16+
 and lld-link, Visual Studio Build Tools with the C++ desktop workload
 and a Windows SDK. From PowerShell at the repository root, run
